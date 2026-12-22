@@ -1,0 +1,173 @@
+.observability-panel {
+  height: 100%;
+  overflow: auto;
+  padding: 32px clamp(20px, 4vw, 56px) 64px;
+  background: var(--color-bg-primary, #f7f7f8);
+  color: var(--color-text-primary, #1f2328);
+}
+
+.observability-panel__header {
+  max-width: 880px;
+  margin: 0 auto 24px;
+}
+
+.observability-panel__header h1 {
+  margin: 0 0 8px;
+  font-size: 24px;
+  font-weight: 600;
+}
+
+.observability-panel__header p {
+  margin: 0;
+  color: var(--color-text-secondary, #5b6270);
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+.observability-card,
+.observability-advanced {
+  max-width: 880px;
+  margin: 0 auto 16px;
+  padding: 18px 20px;
+  border: 1px solid var(--color-border-default, #e3e5e8);
+  border-radius: 14px;
+  background: var(--color-surface-card, #ffffff);
+}
+
+.observability-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+  max-width: 880px;
+  margin: 0 auto 16px;
+}
+
+.observability-grid .observability-card {
+  margin: 0;
+}
+
+.observability-card__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.observability-card h2,
+.observability-advanced h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.observability-card p,
+.observability-advanced p {
+  margin: 0;
+  color: var(--color-text-secondary, #5b6270);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.observability-count {
+  flex-shrink: 0;
+  min-width: 28px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--color-action-primary-subtle, #eef3ff);
+  color: var(--color-text-link, #3461d1);
+  font-size: 12px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.observability-empty {
+  padding: 8px 0 2px;
+  color: var(--color-text-muted, #8a919f);
+}
+
+.observability-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.observability-list li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: 1px dashed var(--color-border-subtle, #eef0f3);
+}
+
+.observability-list li:last-child { border-bottom: 0; }
+
+.observability-list__main {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.observability-list__meta {
+  flex-shrink: 0;
+  color: var(--color-text-muted, #8a919f);
+  font-size: 11.5px;
+}
+
+.observability-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.observability-chip {
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border-default, #e3e5e8);
+  background: var(--color-bg-secondary, #f6f7f9);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.observability-link,
+.observability-advanced__actions button {
+  border: 1px solid var(--color-border-default, #dcdfe4);
+  border-radius: 8px;
+  background: var(--color-surface-card, #fff);
+  color: var(--color-text-primary, #1f2328);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.observability-link {
+  margin-top: 12px;
+  padding: 6px 10px;
+}
+
+.observability-link:hover,
+.observability-advanced__actions button:hover {
+  border-color: var(--color-border-strong, #aeb5c0);
+}
+
+.observability-advanced {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.observability-advanced__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.observability-advanced__actions button {
+  padding: 7px 11px;
+}

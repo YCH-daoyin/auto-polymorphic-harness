@@ -1,0 +1,79 @@
+# Auto-Polymorphic Harness（JiuwenSwarm fork）
+
+> 状态：`v0.2.6-alpha.1` 公开 alpha 预览。基于 JiuwenSwarm / WorkSwarm `0.2.5.beta1`（Apache-2.0），上游仓库：https://github.com/openJiuwen-ai/jiuwenswarm 。
+
+## 来源与修改声明
+
+本仓库是 upstream 的修改版（modified distribution），不是上游官方发布。主要修改：新增入口元 LLM 四态路由、请求级执行 profile、任务账本、Design 隐藏会话回流、路由实时探针，并修复陪伴轮历史写入与元 LLM 判定权威性问题。原许可证见 `LICENSE`；上游版权与许可声明由上游 LICENSE 保留。实验性 alpha，不提供官方支持。
+
+## 这是什么
+
+一个面向“单一连续对话”的 harness 实验分支：用户不再手动切换模式、不因切模式新开会话；入口用元 LLM 按每轮内容自动分流到四种执行画像：
+
+| 路由 | 说明 | 执行画像 |
+|---|---|---|
+| `companion` | 情感陪伴、闲聊、关系、回忆 | 陪伴主 LLM + 记忆召回/写回 |
+| `work` | 一般工作、文档、分析、计划 | DeepAdapter |
+| `code` | 软件开发：改代码、调试、仓库操作、构建测试 | CodeAdapter（统一 MemoryRail） |
+| `design` | 视图设计：海报/封面/画布/流程图/视图呈现修改 | DesignerAdapter（隐藏子会话，结果回流） |
+
+**路由权威**：元 LLM 返回可解析 JSON 时直接采用（`by=meta`）；只有 LLM 调用失败或输出不可解析时才走关键词规则兜底（`by=rule, confidence=0.4`）。规则不会在 LLM 成功后覆盖结果。
+
+## 核心特性
+
+- **每轮执行 profile**：`work/code` 可在同一会话内按轮切换，不写回会话锁定的 mode。
+- **任务账本**：结构化 `task_ledger.db`（任务/步骤/产物/决策/尝试/教训）；摘要注入提示词；确认教训幂等写回 `memory.db`。
+- **视图设计自动接入**：design 路由创建/复用隐藏设计会话，事件 `session_id` 翻译回父会话并回写 history；隐藏子会话通过 `mozi_hidden` 过滤。
+- **可观测路由**：侧栏实时探针消费 `chat.route` / `chat.route.step`，按真实执行步骤点亮分支；可关闭。
+- **可配置形态**：`MOZI_PROFILE_PATH` / `workspace/mozi_profile.json` 配置文件可覆盖助手名称、称呼、人设句、侧栏标签；前端形态集中在 `companionUiProfile.ts`。
+
+## 快速开始（草案）
+
+依赖安装沿用上游：
+
+```bash
+pip install -e .
+```
+
+构建前端（仓库内）：
+
+```bash
+cd jiuwenswarm/channels/web/frontend
+npm install
+npm run build
+```
+
+启动与上游一致（按部署方式选择）：
+
+```bash
+jiuwenswarm-start --name dev all
+```
+
+可用开关（回滚）：
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `MOZI_AUTO_PROFILE_OVERRIDE` | `on` | 设为 `off` 关闭每轮 work/code profile 覆盖 |
+| `MOZI_AUTO_DESIGN_HANDOFF` | `on` | 设为 `off` 关闭 design 隐藏会话改道 |
+| `MOZI_ROUTE_PROBE` | `on` | 设为 `off` 关闭侧栏探针事件 |
+| `MOZI_PROFILE_PATH` | 空 | 指向陪伴 profile JSON（示例见 `examples/mozi_profile.example.json`） |
+
+## 目录（新增/改造）
+
+- `jiuwenswarm/server/runtime/companion_pipeline.py`：四态路由、路由持久化、陪伴回复
+- `jiuwenswarm/server/runtime/companion_profile.py`：可配置人设 profile
+- `jiuwenswarm/server/runtime/task_ledger.py`：任务账本
+- `jiuwenswarm/server/runtime/design_bridge.py`：design handoff 桥
+- `jiuwenswarm/server/agent_ws_server.py`：入口分流、profile override、探针事件
+- `jiuwenswarm/channels/web/frontend/src/config/companionUiProfile.ts`：前端形态配置
+
+## 已知限制（alpha）
+
+- 实验性发布，不提供企业支持；接口可能变动。
+- design 仍依赖隐藏 `team.design` 会话与 DesignerAdapter。
+- 个人形态/头像资产/文档仍在继续拆分，公开版不应默认携带个人设定与私人素材。
+- 仅在单模型环境验证；未吸收上游 0.2.11 的 `mode.set/get`、PTC 等（见评估文档）。
+
+## License 与归属
+
+Apache-2.0。保留上游 `LICENSE`、fork 来源说明与本修改声明；不得暗示 Jiuwen 团队对本修改版背书。
