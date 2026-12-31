@@ -1944,6 +1944,7 @@ async def _restore_history_prefix(
         history_records = list(history_snapshot.records)
         replay_cursor = history_snapshot.replay_cursor
     else:
+        batch = None
         try:
             reader = read_session_history_replay if pending_history_records(session_id) else read_history_replay
             batch = await run_history_io(reader, session_id,
@@ -1951,21 +1952,61 @@ async def _restore_history_prefix(
         except HistoryReplayError as exc:
             if exc.code != "HISTORY_RESTORE_LIMIT" or session is None:
                 raise
-            from jiuwenswarm.server.runtime.session.context_migration import (
-                migrate_history_context,
-            )
+            # 墨者热修：HISTORY_RESTORE_LIMIT 分支也必须遵守 MOZI_LEGACY_CONTEXT_MIGRATION
+            # 和超大历史阈值。否则超大历史会话（如 24MB/5990 条）每次适配器重建都会掉进
+            # migrate_history_context 的逐页 native 压缩（分钟级、且并发唤醒时互相踩
+            # checkpoint owner 触发 HISTORY_RESTORE_CHANGED），表现为消息长时间无回复。
+            legacy_migration_disabled = os.environ.get(
+                "MOZI_LEGACY_CONTEXT_MIGRATION", "on"
+            ).strip().lower() in {"0", "off", "false", "no"}
+            history_too_large = False
+            history_bytes = 0
+            try:
+                from jiuwenswarm.server.runtime.session.session_history import get_read_history_path
 
-            return await migrate_history_context(
-                context_engine=context_engine, session=session, processors=_get_context_processors(react_agent),
-                before_request_id=boundary_request_id,
-            )
+                history_path = get_read_history_path(session_id)
+                history_bytes = history_path.stat().st_size if history_path.exists() else 0
+                max_bytes = int(os.environ.get(
+                    "MOZI_LEGACY_MIGRATION_MAX_BYTES", str(8 * 1024 * 1024)
+                ) or "8388608")
+                history_too_large = history_bytes > max_bytes
+            except Exception:
+                history_too_large = False
+            if legacy_migration_disabled or history_too_large:
+                try:
+                    history_records = await run_history_io(load_history_records, session_id)
+                except MemoryError as mem_exc:
+                    raise HistoryReplayError(
+                        "Insufficient memory while reading restored history",
+                        code="HISTORY_RESTORE_RESOURCE",
+                    ) from mem_exc
+                except Exception as read_exc:
+                    raise HistoryReplayError(
+                        "History could not be read for context restore"
+                    ) from read_exc
+                replay_cursor = None
+                logger.warning(
+                    "[ContextMigration] restore budget exceeded; skip legacy migration and rebuild directly: "
+                    "session=%s bytes=%d legacy_migration_disabled=%s",
+                    session_id, history_bytes, legacy_migration_disabled,
+                )
+            else:
+                from jiuwenswarm.server.runtime.session.context_migration import (
+                    migrate_history_context,
+                )
+
+                return await migrate_history_context(
+                    context_engine=context_engine, session=session, processors=_get_context_processors(react_agent),
+                    before_request_id=boundary_request_id,
+                )
         except MemoryError as exc:
             raise HistoryReplayError("Insufficient memory while reading restored history",
                                      code="HISTORY_RESTORE_RESOURCE") from exc
         except Exception as exc:
             raise HistoryReplayError("History could not be read for context restore") from exc
-        history_records = batch.records
-        replay_cursor = batch.prefix_cursor
+        if batch is not None:
+            history_records = batch.records
+            replay_cursor = batch.prefix_cursor
 
     # Project segments: only replay history belonging to the active project.
     # Untagged legacy records belong to the session's original project; other

@@ -332,7 +332,13 @@ def _latest_compact_summary(session_ids: list[str], *, max_chars: int = 1500) ->
             except Exception:
                 continue
             if rec.get("event_type") == "context.compact_summary" and isinstance(rec.get("content"), str):
-                latest = rec["content"].strip()
+                content = rec["content"].strip()
+                # The DialogueCompressor's handoff block is wrapped in
+                # <memory_block_dialogue>…</memory_block_dialogue> and is a raw
+                # transcript dump, not a usable summary — never feed it to the
+                # capsule prompt or the fallback summary (it poisoned both).
+                if content and "<memory_block_dialogue>" not in content and "</memory_block_dialogue>" not in content:
+                    latest = content
         if latest:
             return latest[:max_chars]
     return ""
@@ -366,13 +372,27 @@ def _extract_json(raw: str) -> dict[str, Any] | None:
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
     hit = re.search(r"\{[\s\S]*\}", text)
-    if hit is None:
-        return None
-    try:
-        obj = json.loads(hit.group(0))
-    except Exception:
-        return None
-    return obj if isinstance(obj, dict) else None
+    if hit is not None:
+        try:
+            obj = json.loads(hit.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    # Tolerant fallback: prose/trailing text around the JSON (or a stray brace
+    # before it) breaks the greedy slice above; scan from each '{' for the
+    # first decodable object instead.
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx >= 0:
+        try:
+            obj, _end = decoder.raw_decode(text[idx:])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        idx = text.find("{", idx + 1)
+    return None
 
 
 def _clean_list(value: Any, *, limit: int, max_chars: int = 240) -> list[str]:
@@ -466,11 +486,25 @@ async def _call_default_llm(
     temperature: float = 0.2,
     timeout: float = 60.0,
 ) -> str:
+    """Capsule JSON call: thinking is disabled on purpose.
+
+    deepseek-flash emits ``reasoning_content`` that draws from the same
+    ``max_tokens`` budget; a long think left the JSON content empty or cut in
+    half (observed: raw_len=0..768 → unparsable → fallback). Disabling thinking
+    gives the whole budget to the JSON (verified: reasoning_len=0, full JSON).
+    """
     from jiuwenswarm.server.runtime.chat_router import call_chat_model
 
-    return await call_chat_model(
-        messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout,
-    )
+    try:
+        return await call_chat_model(
+            messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout,
+            thinking="disabled",
+        )
+    except TypeError:
+        # Backwards-compatible with older/monkeypatched call_chat_model signatures.
+        return await call_chat_model(
+            messages, max_tokens=max_tokens, temperature=temperature, timeout=timeout,
+        )
 
 
 async def _generate_capsule_draft(
@@ -504,6 +538,7 @@ async def _generate_capsule_draft(
     caller = llm or _call_default_llm
     last_reason = "empty"
     last_len = 0
+    last_head = ""
     for budget in _CAPSULE_LLM_TOKEN_BUDGETS:
         raw = ""
         try:
@@ -517,18 +552,20 @@ async def _generate_capsule_draft(
             continue
         raw = str(raw or "")
         last_len = len(raw)
+        last_head = raw[:120].replace("\n", "\\n")
         if not raw.strip():
             last_reason = "empty"
             continue
         obj = _extract_json(raw)
         if obj is None:
-            # A truncated JSON (max_tokens too small) fails to parse; retry with a larger budget.
+            # A truncated JSON (max_tokens too small or thinking ate the budget)
+            # fails to parse; retry with a larger budget.
             last_reason = "unparsable_or_truncated"
             continue
         return _normalize_capsule_draft(obj, fallback=fallback)
     _log_warning(
-        "[MemoryV3] capsule llm fallback line=%s reason=%s raw_len=%d budgets=%s",
-        line.get("line_id"), last_reason, last_len, list(_CAPSULE_LLM_TOKEN_BUDGETS),
+        "[MemoryV3] capsule llm fallback line=%s reason=%s raw_len=%d raw_head=%r budgets=%s",
+        line.get("line_id"), last_reason, last_len, last_head, list(_CAPSULE_LLM_TOKEN_BUDGETS),
     )
     return fallback
 
@@ -858,6 +895,12 @@ async def prepare_turn(
         except Exception:
             pass
         return ""
+    try:
+        # Phase 4c: materialize the eternal companion line even on project turns
+        # so explicit ``line_id=line_companion`` callers no longer fail closed.
+        ensure_companion_line(now=ts)
+    except Exception:
+        pass
     line = ensure_project_line(
         pid, str(ctx.get("project_dir") or ""), str(ctx.get("project_name") or ""), now=ts,
     )
@@ -971,6 +1014,12 @@ def prepare_turn_sync(
         except Exception:
             pass
         return ""
+    try:
+        # Phase 4c: materialize the eternal companion line even on project turns
+        # so explicit ``line_id=line_companion`` callers no longer fail closed.
+        ensure_companion_line(now=ts)
+    except Exception:
+        pass
     line = ensure_project_line(
         pid, str(ctx.get("project_dir") or ""), str(ctx.get("project_name") or ""), now=ts,
     )

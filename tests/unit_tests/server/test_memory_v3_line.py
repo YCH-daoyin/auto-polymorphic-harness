@@ -440,3 +440,123 @@ def test_rail_wakeup_cap_matches_block_budget():
     source = Path(rpr.__file__).read_text(encoding="utf-8")
     assert "wake_block[:WAKEUP_BLOCK_MAX_CHARS]" in source
     assert "wake_block[:4000]" not in source
+
+
+# ── regressions from Phase 4 live verification (rev7 capsule fallback) ──────
+
+def test_call_chat_model_sends_thinking_disabled_only_when_requested(monkeypatch):
+    from jiuwenswarm.server.runtime import chat_router
+
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"choices": [{"message": {"content": "OK"}}]}
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured["payload"] = json
+            return _Resp()
+
+    monkeypatch.setattr(chat_router.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(
+        chat_router, "_model_entry",
+        lambda: {"model_client_config": {
+            "api_base": "http://stub", "api_key": "k", "model_name": "deepseek-flash"}},
+    )
+    messages = [{"role": "user", "content": "hi"}]
+
+    asyncio.run(chat_router.call_chat_model(messages, max_tokens=64))
+    assert "thinking" not in captured["payload"]
+
+    asyncio.run(chat_router.call_chat_model(messages, max_tokens=64, thinking="disabled"))
+    assert captured["payload"]["thinking"] == {"type": "disabled"}
+
+
+def test_capsule_default_llm_disables_thinking(monkeypatch):
+    """deepseek-flash reasoning_content eats max_tokens and truncates the JSON;
+    the capsule call must disable thinking (observed: content_len 0..768)."""
+    from jiuwenswarm.server.runtime import chat_router
+
+    seen = {}
+
+    async def fake_chat(messages, *, max_tokens=0, temperature=0.0, timeout=0.0, thinking=None):
+        seen.update({"max_tokens": max_tokens, "thinking": thinking})
+        return "{}"
+
+    monkeypatch.setattr(chat_router, "call_chat_model", fake_chat)
+    out = asyncio.run(service._call_default_llm([{"role": "user", "content": "x"}], max_tokens=2000))
+    assert out == "{}"
+    assert seen["thinking"] == "disabled"
+    assert seen["max_tokens"] == 2000
+
+
+def test_capsule_default_llm_tolerates_old_signature(monkeypatch):
+    from jiuwenswarm.server.runtime import chat_router
+
+    seen = {}
+
+    async def legacy_chat(messages, *, max_tokens=0, temperature=0.0, timeout=0.0):
+        seen.update({"max_tokens": max_tokens})
+        return "ok"
+
+    monkeypatch.setattr(chat_router, "call_chat_model", legacy_chat)
+    assert asyncio.run(service._call_default_llm([{"role": "user", "content": "x"}])) == "ok"
+    assert seen["max_tokens"] == 2000
+
+
+def test_extract_json_tolerates_prose_and_stray_braces():
+    payload = json.dumps({"title": "T", "pointers": []}, ensure_ascii=False)
+    assert service._extract_json("说明 {not json} 后面 " + payload + " 完") == {"title": "T", "pointers": []}
+    # truncated JSON is still rejected (caller retries with a bigger budget)
+    assert service._extract_json('{"title":"半截') is None
+    assert service._extract_json("纯文本没有 JSON") is None
+
+
+def test_latest_compact_summary_ignores_memory_block_dialogue(tmp_path, monkeypatch):
+    from jiuwenswarm.server.runtime.session import session_history as sh
+
+    hist = tmp_path / "history.jsonl"
+    rows = [
+        {"role": "assistant", "event_type": "context.compact_summary",
+         "content": "<memory_block_dialogue>\n<meaning>handoff dump</meaning>\n</memory_block_dialogue>"},
+        {"role": "assistant", "event_type": "context.compact_summary",
+         "content": "        "},
+    ]
+    hist.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(sh, "get_read_history_path", lambda sid: hist)
+
+    # Only a <memory_block_dialogue> handoff dump exists -> not a summary.
+    assert service._latest_compact_summary(["s1"]) == ""
+
+    with hist.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"role": "assistant", "event_type": "context.compact_summary",
+                             "content": "PLAIN_SUMMARY：本轮做完了 X，下一步 Y。"}, ensure_ascii=False) + "\n")
+    assert service._latest_compact_summary(["s1"]) == "PLAIN_SUMMARY：本轮做完了 X，下一步 Y。"
+
+
+def test_fallback_capsule_carries_structural_fingerprint(v3_env):
+    """A fallback capsule must be detectable without relying on summary prefix."""
+    async def broken_llm(messages, **kwargs):
+        raise RuntimeError("llm offline")
+
+    line = memory_v3.ensure_project_line("proj_alpha", "/home/user/alpha", "甲", now=1000.0)
+    memory_v3.bind_session_to_line("sess-a", line["line_id"], now=1001.0)
+    result = asyncio.run(memory_v3.sleep_line(line["line_id"], llm=broken_llm, now=2000.0))
+    cap = result["capsule"]
+    # structural fingerprint used by the live-verification script
+    assert cap["title"] == "甲 · 休眠胶囊"
+    assert cap["title"].endswith("· 休眠胶囊")
+    assert int(cap["pointers_count"]) == 0
+    assert list(cap["pointers"]) == []

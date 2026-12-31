@@ -17956,7 +17956,37 @@ class JiuWenSwarmDeepAdapter:
                             self._instance.ability_manager.add(tool.card)
                 except ImportError:
                     pass
+        # Memory V3 Phase 4b（单一记忆入口）：模型侧只保留 memory_v3_recall 一条记忆工具。
+        # 旧 SDK 记忆工具（memory_search/memory_get/write_memory/edit_memory/read_memory）
+        # 从本轮 ability_manager 摘掉（rail 本身保留，旧库读取已由 memory_v3 的 legacy 桥覆盖）；
+        # 设 MOZI_MEMORY_V3_SINGLE_ENTRY=off 可回滚为旧工具并存的形态。
+        try:
+            if os.environ.get("MOZI_MEMORY_V3_SINGLE_ENTRY", "on").strip().lower() not in {
+                "0", "off", "false", "no",
+            }:
+                self._suppress_legacy_memory_tools()
+        except Exception:
+            logger.debug("[JiuWenSwarmDeepAdapter] suppress legacy memory tools failed", exc_info=True)
         stage_timer.mark("memory_tools")
+
+    _LEGACY_MEMORY_TOOL_NAMES = (
+        "memory_search", "memory_get", "write_memory", "edit_memory", "read_memory",
+    )
+
+    def _suppress_legacy_memory_tools(self) -> list[str]:
+        """Phase 4b: hide legacy SDK memory tools so memory_v3_recall is the single entry."""
+        instance = getattr(self, "_instance", None)
+        manager = getattr(instance, "ability_manager", None)
+        if manager is None:
+            return []
+        removed: list[str] = []
+        for tool_name in self._LEGACY_MEMORY_TOOL_NAMES:
+            try:
+                manager.remove(tool_name)
+                removed.append(tool_name)
+            except Exception:
+                pass
+        return removed
 
     @staticmethod
     def _should_register_acp_runtime_tools(

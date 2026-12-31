@@ -2935,6 +2935,25 @@ class ExecutionRequests:
                     )
                 except Exception:
                     logger.debug("[TaskLedger] observe event failed", exc_info=True)
+                # Memory V3 Phase 4a：每轮最终回复后异步抽取本轮敲定的 L2 条目
+                # （不依赖休眠；由 LLM 判断，写回走 remember() 闸门）。
+                if et_for_ledger == "chat.final":
+                    try:
+                        _final_content = str(payload_for_ledger.get("content") or "").strip()
+                        _turn_user_text = _request_query_text(request)
+                        if _final_content and _turn_user_text:
+                            from jiuwenswarm.common.memory_v3.turn_write import (
+                                schedule_turn_ledger_write,
+                            )
+
+                            schedule_turn_ledger_write(
+                                str(request.session_id or ""),
+                                _turn_user_text,
+                                _final_content,
+                                request_id=str(request.request_id or ""),
+                            )
+                    except Exception:
+                        logger.debug("[MemoryV3] turn ledger schedule failed", exc_info=True)
                 try:
                     _probe_route = str((request.metadata or {}).get("mozi_route") or "")
                     if _probe_route and _probe_route != "companion":

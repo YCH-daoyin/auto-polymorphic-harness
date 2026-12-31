@@ -19,6 +19,7 @@ from .recall import (
     remember,
     scope_of_line,
     sync_capsule_pointers,
+    backfill_capsule_pointers,
 )
 from .service import (
     AUTO_RECALL_BLOCK_MAX_CHARS,
@@ -65,7 +66,7 @@ __all__ = [
     "COMPANION_SCOPE", "L2_KINDS", "COMPANION_KINDS", "PROJECT_FROM_COMPANION_KINDS",
     "SECTION_TYPE_WAKEUP", "SECTION_TYPE_RECALL", "SECTION_TYPE_CAPSULE_CARDS",
     "ALLOWED_SECTION_TYPES",
-    "project_scope", "scope_of_line", "recall", "remember", "sync_capsule_pointers",
+    "project_scope", "scope_of_line", "recall", "remember", "sync_capsule_pointers", "backfill_capsule_pointers",
     "build_capsule_cards_block", "build_recall_block",
     "sync_line_transcripts", "search_line_transcripts", "search_legacy_l3", "l0_coordinates",
 ]

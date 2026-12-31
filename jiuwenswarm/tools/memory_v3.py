@@ -85,6 +85,9 @@ def main() -> None:
     l4_search_parser.add_argument("query")
     l4_search_parser.add_argument("--limit", type=int, default=5)
 
+    backfill_parser = sub.add_parser("backfill", help="replay stored capsules into the line's L2 ledger")
+    backfill_parser.add_argument("line_id")
+
     args = parser.parse_args()
     if args.command == "lines":
         _print(memory_v3.list_lines())
@@ -158,6 +161,14 @@ def main() -> None:
         from jiuwenswarm.common.memory_v3 import transcript
 
         _print(transcript.search_line_transcripts(args.line_id, args.query, limit=args.limit))
+    elif args.command == "backfill":
+        from jiuwenswarm.common.memory_v3 import store
+
+        result = memory_v3.backfill_capsule_pointers(args.line_id)
+        result["line_id"] = args.line_id
+        result["ledger_entries"] = len(store.list_ledger_entries(
+            memory_v3.project_scope(args.line_id), limit=500))
+        _print(result)
 
 
 if __name__ == "__main__":

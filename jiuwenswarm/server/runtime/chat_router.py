@@ -162,8 +162,15 @@ async def call_chat_model(
     max_tokens: int = 512,
     temperature: float = 0.5,
     timeout: float = 45.0,
+    thinking: str | None = None,
 ) -> str:
-    """按当前默认模型配置发一次纯文本 chat completion；失败返回空串。"""
+    """按当前默认模型配置发一次纯文本 chat completion；失败返回空串。
+
+    ``thinking="disabled"`` 时显式关闭推理模型的思考输出（请求体
+    ``thinking={"type":"disabled"}``）。deepseek-flash 的 reasoning_content 会占用
+    max_tokens 预算：思考一长，content 就被截成半截甚至为空；只做结构化抽取的
+    调用（休眠胶囊、turn 台账）必须关掉它，否则会拿到截断的 JSON。
+    """
     entry = _model_entry()
     if entry is None:
         return ""
@@ -180,6 +187,8 @@ async def call_chat_model(
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if str(thinking or "").strip().lower() in {"disabled", "disable", "off", "none"}:
+        payload["thinking"] = {"type": "disabled"}
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(

@@ -5,7 +5,7 @@ This repository is based on JiuwenSwarm / WorkSwarm 0.2.12.alpha1 under the Apac
 Upstream source: https://github.com/openJiuwen-ai/jiuwenswarm
 Modifications: auto-polymorphic per-turn routing, request-level execution profiles, task ledger,
 design handoff/relay, route probe UI, project scope and session segments, on-demand skill loading,
-line-scoped memory capsules, scoped ledger recall and L4 transcript / legacy memory bridge (Memory V3 Phase 1+2+3), realtime TTS/viseme plumbing and related fixes.
+line-scoped memory capsules, scoped ledger recall, L4 transcript / legacy memory bridge and turn-level ledger writes (Memory V3 Phase 1+2+3+4), realtime TTS/viseme plumbing and related fixes.
 See AUTO_POLYMORPHIC_HARNESS.md.
 
 Licensed under the Apache License, Version 2.0 (see LICENSE). No endorsement by upstream is implied.

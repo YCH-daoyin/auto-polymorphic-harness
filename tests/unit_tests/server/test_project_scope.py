@@ -612,3 +612,56 @@ def test_refresh_coding_memory_links_reaches_plugin_mounted_rail(monkeypatch, tm
     dirs = item["memory_dirs"]
     assert any(path.endswith("memory/managed-http/memory/墨子-c57791ad9497") for path in dirs)
     assert any(path.endswith("memory/managed-http/memory/project-proj_33dec17b") for path in dirs)
+
+
+@pytest.mark.asyncio
+async def test_restore_limit_honors_disabled_legacy_migration(monkeypatch):
+    """Large-history restore-limit fallback must not enter paged LLM migration
+    when MOZI_LEGACY_CONTEXT_MIGRATION=off; it should rebuild directly."""
+    from jiuwenswarm.agents.harness.common import session_ops_service as service
+    from jiuwenswarm.server.runtime.session import context_migration, session_history, session_metadata
+
+    monkeypatch.setenv("MOZI_LEGACY_CONTEXT_MIGRATION", "off")
+    monkeypatch.setattr(session_history, "pending_history_records", lambda sid: False)
+
+    def raise_limit(*args, **kwargs):
+        from jiuwenswarm.server.runtime.session.history_replay import HistoryReplayError
+        raise HistoryReplayError("History context exceeds the restore budget", code="HISTORY_RESTORE_LIMIT")
+
+    monkeypatch.setattr(service, "read_history_replay", raise_limit)
+    records = [
+        {"role": "user", "content": "hello", "request_id": "r1", "project_id": "p1"},
+        {"role": "assistant", "content": "hi", "request_id": "r1", "project_id": "p1"},
+    ]
+    monkeypatch.setattr(service, "load_history_records", lambda sid: records)
+    monkeypatch.setattr(session_metadata, "get_session_metadata", lambda *a, **k: {})
+    migrate = AsyncMock()
+    monkeypatch.setattr(context_migration, "migrate_history_context", migrate)
+    monkeypatch.setattr(service, "_fork_source_for_session", lambda sid, recs: None)
+    built = [object()]
+
+    class FakeContext:
+        def context_id(self):
+            return "default_context_id"
+
+    created = {}
+    async def fake_create_context(*, session, processors, history_messages):
+        created["messages"] = list(history_messages)
+
+    engine = SimpleNamespace(
+        create_context=fake_create_context,
+        get_context=lambda **kwargs: FakeContext(),
+        save_contexts=AsyncMock(),
+    )
+    session = SimpleNamespace(get_state=lambda k=None: None, update_state=lambda *a, **k: None)
+    agent = SimpleNamespace(react_agent=SimpleNamespace(
+        context_engine=engine, _config=SimpleNamespace(context_processors=[]),
+    ))
+    monkeypatch.setattr(service, "_build_context_messages_from_history", lambda recs: (built, 0))
+    ok = await service._restore_history_prefix(
+        agent, "sid-restore-limit", agent.react_agent, engine, session, None, "",
+        None, False,
+    )
+    assert ok is True
+    assert created["messages"] == built
+    assert migrate.await_count == 0

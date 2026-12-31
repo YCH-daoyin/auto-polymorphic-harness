@@ -509,6 +509,28 @@ def sync_capsule_pointers(line_id: str, capsule: dict[str, Any]) -> int:
     return inserted
 
 
+def backfill_capsule_pointers(line_id: str) -> dict[str, int]:
+    """Phase 4c: replay every stored capsule (oldest rev first) into the L2 ledger.
+
+    Idempotent: ``sync_capsule_pointers`` dedupes by (scope, kind, text), so a
+    second run inserts 0.
+    """
+    lid = str(line_id or "").strip()
+    if not lid:
+        return {"capsules": 0, "inserted": 0}
+    try:
+        capsules = sorted(
+            store.list_capsules(lid),
+            key=lambda c: (int(c.get("rev") or 0), float(c.get("created_at") or 0)),
+        )
+    except Exception:
+        return {"capsules": 0, "inserted": 0}
+    inserted = 0
+    for capsule in capsules:
+        inserted += sync_capsule_pointers(lid, capsule)
+    return {"capsules": len(capsules), "inserted": inserted}
+
+
 def _gate_hits(result: dict[str, Any]) -> list[dict[str, Any]]:
     """Defense #3: drop any entry not covered by the caller's effective scopes."""
     allowed = set(result.get("scope_filter", {}).get("effective_scopes") or [])
@@ -639,5 +661,6 @@ __all__ = [
     "SECTION_TYPE_WAKEUP", "SECTION_TYPE_RECALL", "SECTION_TYPE_CAPSULE_CARDS",
     "ALLOWED_SECTION_TYPES", "RECALL_BLOCK_MAX_CHARS",
     "project_scope", "scope_of_line", "recall", "remember", "sync_capsule_pointers",
+    "backfill_capsule_pointers",
     "build_capsule_cards_block", "build_recall_block",
 ]
