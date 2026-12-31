@@ -1,5 +1,6 @@
 # coding: utf-8
-"""Memory V3: Phase 1 (lines/capsules/wake-up) + Phase 2 (scoped ledger recall)."""
+"""Memory V3: Phase 1 (lines/capsules/wake-up), Phase 2 (scoped recall), Phase 3 (L4 + legacy L3/L0)."""
+from .legacy import l0_coordinates, search_legacy_l3
 from .paths import capsules_db_path, ledger_db_path, lines_db_path, memory_v3_dir
 from .recall import (
     ALLOWED_SECTION_TYPES,
@@ -48,6 +49,7 @@ from .service import (
     wake_line,
     wake_line_sync,
 )
+from .transcript import search_line_transcripts, sync_line_transcripts
 
 __all__ = [
     "COMPANION_LINE_ID", "RECENT_ROUNDS_N", "IDLE_TIMEOUT_SECONDS", "WAKEUP_BLOCK_MAX_CHARS",
@@ -65,4 +67,5 @@ __all__ = [
     "ALLOWED_SECTION_TYPES",
     "project_scope", "scope_of_line", "recall", "remember", "sync_capsule_pointers",
     "build_capsule_cards_block", "build_recall_block",
+    "sync_line_transcripts", "search_line_transcripts", "search_legacy_l3", "l0_coordinates",
 ]

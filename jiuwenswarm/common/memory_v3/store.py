@@ -138,9 +138,29 @@ CREATE TABLE IF NOT EXISTS recall_events (
     capsule_cards INTEGER NOT NULL DEFAULT 0,
     escalated INTEGER NOT NULL DEFAULT 0,
     denied_reason TEXT NOT NULL DEFAULT '',
+    l4_hits INTEGER NOT NULL DEFAULT 0,
+    legacy_hits INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_recall_events_created ON recall_events(created_at DESC);
+CREATE TABLE IF NOT EXISTS transcript_entries (
+    entry_id TEXT PRIMARY KEY,
+    line_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    ts REAL NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transcript_line_ts ON transcript_entries(line_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_transcript_session ON transcript_entries(session_id);
+CREATE TABLE IF NOT EXISTS transcript_sync_state (
+    session_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL DEFAULT '',
+    ino INTEGER NOT NULL DEFAULT 0,
+    offset INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -152,8 +172,29 @@ def _capsules_conn():
     return _open(v3_paths.capsules_db_path(), _CAPSULES_SCHEMA)
 
 
-def _ledger_conn():
-    return _open(v3_paths.ledger_db_path(), _LEDGER_SCHEMA)
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    """Additive migration for databases created by an older schema version."""
+    try:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    except Exception:
+        return
+    for name, decl in columns.items():
+        if name in existing:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        except Exception:
+            pass
+
+
+@contextmanager
+def _ledger_conn() -> Iterator[sqlite3.Connection]:
+    with _open(v3_paths.ledger_db_path(), _LEDGER_SCHEMA) as conn:
+        _ensure_columns(conn, "recall_events", {
+            "l4_hits": "INTEGER NOT NULL DEFAULT 0",
+            "legacy_hits": "INTEGER NOT NULL DEFAULT 0",
+        })
+        yield conn
 
 
 def _row_to_line(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -478,7 +519,12 @@ def find_active_ledger_entry(scope: str, kind: str, text: str) -> dict[str, Any]
 
 
 def _query_score(query: str, haystack: str) -> int:
-    """Loose lexical score: exact terms score 3, CJK/alnum bigrams score 1 each."""
+    """Loose lexical score: exact terms score 3, CJK bigrams score 1 each.
+
+    ASCII/alnum tokens must match exactly (substring): bigram fallback applies
+    only to CJK runs, otherwise e.g. ``SECONDROUND22`` would match every text
+    containing the shared ``round`` bigrams.
+    """
     tokens = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", str(query or "").casefold())
     if not tokens:
         return 0
@@ -487,7 +533,7 @@ def _query_score(query: str, haystack: str) -> int:
         if token in haystack:
             score += 3
             continue
-        if len(token) >= 2:
+        if len(token) >= 2 and all("\u4e00" <= ch <= "\u9fff" for ch in token):
             for i in range(len(token) - 1):
                 bigram = token[i : i + 2]
                 if bigram in haystack:
@@ -553,6 +599,8 @@ def log_recall_event(
     capsule_cards: int = 0,
     escalated: bool = False,
     denied_reason: str = "",
+    l4_hits: int = 0,
+    legacy_hits: int = 0,
     recall_id: str = "",
     now: float | None = None,
 ) -> str:
@@ -563,14 +611,15 @@ def log_recall_event(
             INSERT INTO recall_events (
                 recall_id, session_id, caller_scope, requested_scope,
                 effective_scopes_json, query, hits, capsule_cards,
-                escalated, denied_reason, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                escalated, denied_reason, l4_hits, legacy_hits, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rid, str(session_id), str(caller_scope), str(requested_scope),
                 json.dumps(list(effective_scopes or []), ensure_ascii=False),
                 str(query or "")[:500], int(hits), int(capsule_cards),
-                1 if escalated else 0, str(denied_reason), _now(now),
+                1 if escalated else 0, str(denied_reason),
+                int(l4_hits), int(legacy_hits), _now(now),
             ),
         )
     return rid
@@ -592,3 +641,132 @@ def list_recall_events(limit: int = 20) -> list[dict[str, Any]]:
         item["escalated"] = bool(item.get("escalated"))
         out.append(item)
     return out
+
+
+# ── transcript_entries (Phase 3: L4 old-round index) ─────────────────────────
+
+def replace_transcript_entries(
+    line_id: str, session_id: str, entries: list[dict[str, Any]], *, now: float | None = None,
+) -> int:
+    """Replace one session's indexed transcript rows (bounded, rebuildable)."""
+    ts = _now(now)
+    rows = []
+    for item in entries:
+        text = " ".join(str(item.get("text") or "").split())
+        if not text:
+            continue
+        rows.append((
+            str(item["entry_id"]), str(line_id), str(session_id),
+            float(item.get("ts") or 0.0), str(item.get("role") or ""),
+            text[:1500], ts,
+        ))
+    with _ledger_conn() as conn:
+        conn.execute("DELETE FROM transcript_entries WHERE session_id = ?", (str(session_id),))
+        if rows:
+            conn.executemany(
+                "INSERT OR REPLACE INTO transcript_entries "
+                "(entry_id, line_id, session_id, ts, role, text, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+    return len(rows)
+
+
+def delete_transcript_session(session_id: str) -> None:
+    with _ledger_conn() as conn:
+        conn.execute("DELETE FROM transcript_entries WHERE session_id = ?", (str(session_id),))
+
+
+def get_transcript_sync_state(session_id: str) -> dict[str, Any] | None:
+    with _ledger_conn() as conn:
+        row = conn.execute(
+            "SELECT session_id, path, ino, offset, updated_at FROM transcript_sync_state WHERE session_id = ?",
+            (str(session_id),),
+        ).fetchone()
+    return {key: row[key] for key in row.keys()} if row is not None else None
+
+
+def set_transcript_sync_state(
+    session_id: str, *, path: str, ino: int, offset: int, now: float | None = None,
+) -> None:
+    ts = _now(now)
+    with _ledger_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO transcript_sync_state (session_id, path, ino, offset, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                path = excluded.path, ino = excluded.ino,
+                offset = excluded.offset, updated_at = excluded.updated_at
+            """,
+            (str(session_id), str(path), int(ino), int(offset), ts),
+        )
+
+
+def count_transcript_entries(line_id: str) -> int:
+    with _ledger_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM transcript_entries WHERE line_id = ?", (str(line_id),),
+        ).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def search_transcript_entries(
+    line_id: str, query: str, *, limit: int = 5,
+) -> list[dict[str, Any]]:
+    """L4 lexical search over a line's indexed old rounds (own line only)."""
+    q = str(query or "").strip()
+    if not q or not str(line_id or "").strip():
+        return []
+    with _ledger_conn() as conn:
+        rows = conn.execute(
+            "SELECT entry_id, session_id, ts, role, text FROM transcript_entries WHERE line_id = ?",
+            (str(line_id),),
+        ).fetchall()
+    scored: list[tuple[int, float, dict[str, Any]]] = []
+    for row in rows:
+        item = {key: row[key] for key in row.keys()}
+        score = _query_score(q, str(item.get("text") or "").casefold())
+        if score > 0:
+            scored.append((score, float(item.get("ts") or 0.0), item))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    out: list[dict[str, Any]] = []
+    for score, _ts, item in scored[: max(0, int(limit))]:
+        out.append({
+            "scope": f"project:{line_id}",
+            "layer": "l4",
+            "session_id": item["session_id"],
+            "role": item["role"],
+            "ts": item["ts"],
+            "text": item["text"],
+            "score": score,
+            "source": "l4_transcript",
+        })
+    return out
+
+
+def append_transcript_entries(
+    line_id: str, session_id: str, entries: list[dict[str, Any]], *, now: float | None = None,
+) -> int:
+    """Append newly indexed transcript rows for one session (incremental sync)."""
+    ts = _now(now)
+    rows = []
+    for item in entries:
+        text = " ".join(str(item.get("text") or "").split())
+        if not text:
+            continue
+        rows.append((
+            str(item["entry_id"]), str(line_id), str(session_id),
+            float(item.get("ts") or 0.0), str(item.get("role") or ""),
+            text[:1500], ts,
+        ))
+    if not rows:
+        return 0
+    with _ledger_conn() as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO transcript_entries "
+            "(entry_id, line_id, session_id, ts, role, text, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    return len(rows)

@@ -158,6 +158,7 @@ def _finish_recall(
     denied_reason: str,
     query: str,
     now: float,
+    transcript_hits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     result["scope_filter"] = {
         "requested_scope": requested_scope,
@@ -166,9 +167,13 @@ def _finish_recall(
         "kinds": list(result.get("scope_filter", {}).get("kinds") or []),
     }
     result["hits"] = list(hits)
+    result["transcript_hits"] = list(transcript_hits or [])
     result["capsule_cards"] = list(cards)
     result["escalated"] = bool(escalated)
     result["error"] = str(denied_reason or result.get("error") or "")
+    legacy_hits = sum(
+        1 for hit in hits if str(hit.get("layer") or "") in {"l3_legacy", "l0"}
+    )
     rid = store.log_recall_event(
         session_id=session_id,
         caller_scope=caller_scope,
@@ -179,6 +184,8 @@ def _finish_recall(
         capsule_cards=len(cards),
         escalated=escalated,
         denied_reason=denied_reason,
+        l4_hits=len(result["transcript_hits"]),
+        legacy_hits=legacy_hits,
         now=now,
     )
     result["recall_id"] = rid
@@ -214,6 +221,7 @@ def recall(
             "kinds": [],
         },
         "hits": [],
+        "transcript_hits": [],
         "capsule_cards": [],
         "escalated": False,
         "error": "",
@@ -245,9 +253,36 @@ def recall(
         )
 
     hits: list[dict[str, Any]] = []
+    transcript_hits: list[dict[str, Any]] = []
     cards: list[dict[str, Any]] = []
     kinds: list[str] = []
     effective_scopes: list[str] = []
+    try:
+        from . import legacy as v3_legacy
+    except Exception:  # pragma: no cover - legacy bridge is optional
+        v3_legacy = None  # type: ignore[assignment]
+    try:
+        from . import transcript as v3_transcript
+    except Exception:  # pragma: no cover - transcript index is optional
+        v3_transcript = None  # type: ignore[assignment]
+
+    def _legacy_merge(v3_kinds: tuple[str, ...] | list[str], cap: int) -> list[dict[str, Any]]:
+        if v3_legacy is None or cap <= 0:
+            return []
+        try:
+            return v3_legacy.search_legacy_l3(query_text, v3_kinds=v3_kinds, limit=cap)
+        except Exception as exc:  # noqa: BLE001 - legacy bridge degrades quietly
+            _log_warning("[MemoryV3] legacy L3 search failed: %s", type(exc).__name__)
+            return []
+
+    def _l0_merge(cap: int) -> list[dict[str, Any]]:
+        if v3_legacy is None or cap <= 0:
+            return []
+        try:
+            return v3_legacy.l0_coordinates(query_text, limit=cap)
+        except Exception as exc:  # noqa: BLE001
+            _log_warning("[MemoryV3] L0 coordinate read failed: %s", type(exc).__name__)
+            return []
 
     if target_scope == COMPANION_SCOPE:
         if caller_scope == COMPANION_SCOPE:
@@ -268,6 +303,9 @@ def recall(
             hits = store.list_ledger_entries(
                 COMPANION_SCOPE, kinds=kinds, query=query_text, limit=limit,
             )
+            # Phase 3: legacy L3 total ledger + L0 coordinate block (read-only).
+            hits.extend(_legacy_merge(kinds, min(3, limit)))
+            hits.extend(_l0_merge(min(4, limit)))
             cards = _search_capsule_cards(query_text, limit=min(5, max(1, int(limit))))
         else:
             # D4: project line reads only companion preference/fact entries, read-only.
@@ -276,6 +314,8 @@ def recall(
             hits = store.list_ledger_entries(
                 COMPANION_SCOPE, kinds=kinds, query=query_text, limit=limit,
             )
+            hits.extend(_legacy_merge(kinds, min(2, limit)))
+            hits.extend(_l0_merge(min(2, limit)))
             for hit in hits:
                 hit["read_only"] = True
     else:
@@ -304,6 +344,24 @@ def recall(
                 hit["read_only"] = True
                 hit["read_from"] = COMPANION_SCOPE
             hits.extend(companion_hits)
+        # D4: companion coordinates + preference/fact from legacy L3 (read-only).
+        for hit in _legacy_merge(PROJECT_FROM_COMPANION_KINDS, 2):
+            hit["read_from"] = COMPANION_SCOPE
+            hits.append(hit)
+        if query_text:
+            for hit in _l0_merge(2):
+                hit["read_from"] = COMPANION_SCOPE
+                hits.append(hit)
+        # Phase 3: this line's own L4 old rounds (incrementally indexed).
+        line_id_value = str((target_line or {}).get("line_id") or "")
+        if v3_transcript is not None and query_text and line_id_value:
+            try:
+                v3_transcript.sync_line_transcripts(line_id_value)
+                transcript_hits = v3_transcript.search_line_transcripts(
+                    line_id_value, query_text, limit=4,
+                )
+            except Exception as exc:  # noqa: BLE001 - L4 search must never fail recall
+                _log_warning("[MemoryV3] L4 transcript recall failed: %s", type(exc).__name__)
 
     result["ok"] = True
     result["scope"] = target_scope
@@ -312,7 +370,7 @@ def recall(
         result, session_id=session_id, caller_scope=caller_scope,
         requested_scope=target_scope, effective_scopes=effective_scopes,
         hits=hits, cards=cards, escalated=False, denied_reason="",
-        query=query_text, now=ts,
+        query=query_text, now=ts, transcript_hits=transcript_hits,
     )
 
 
@@ -491,6 +549,33 @@ def build_capsule_cards_block(
     return text[:max_chars] if len(text) > max_chars else text
 
 
+def _gate_transcript_hits(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """L4 hits are only visible when the caller's effective scopes own that line."""
+    allowed = set(result.get("scope_filter", {}).get("effective_scopes") or [])
+    raw = list(result.get("transcript_hits") or [])
+    gated = [h for h in raw if str(h.get("scope") or "") in allowed]
+    if len(gated) != len(raw):
+        _log_warning(
+            "[MemoryV3] recall exit gate dropped %d unauthorized L4 hit(s) scope=%s",
+            len(raw) - len(gated), result.get("scope"),
+        )
+    return gated
+
+
+def _short(text: Any, n: int) -> str:
+    t = " ".join(str(text or "").split())
+    return t if len(t) <= n else t[:n].rstrip() + "…"
+
+
+def _fmt_ts(ts: Any) -> str:
+    try:
+        if ts and float(ts) > 0:
+            return time.strftime("%m-%d %H:%M", time.localtime(float(ts)))
+    except Exception:
+        pass
+    return ""
+
+
 def build_recall_block(result: dict[str, Any], *, max_chars: int = _MAX_RECALL_BLOCK_CHARS) -> str:
     """Assemble the recall section for prompts; unauthorized entries are dropped."""
     if not isinstance(result, dict):
@@ -498,24 +583,55 @@ def build_recall_block(result: dict[str, Any], *, max_chars: int = _MAX_RECALL_B
     if not result.get("ok"):
         return ""
     hits = _gate_hits(result)
+    transcript_hits = _gate_transcript_hits(result)
     cards = list(result.get("capsule_cards") or [])
-    if not hits and not cards:
+    if not hits and not cards and not transcript_hits:
         return ""
-    lines = [f"# 记忆召回（scope={result.get('scope') or ''}）"]
-    if hits:
+    ledger_hits = [h for h in hits if str(h.get("layer") or "") not in {"l3_legacy", "l0"}]
+    legacy_hits = [h for h in hits if str(h.get("layer") or "") in {"l3_legacy", "l0"}]
+
+    lines: list[str] = [f"# 记忆召回（scope={result.get('scope') or ''}）"]
+    if ledger_hits:
         lines.append("## 台账命中")
-        for hit in hits:
+        for hit in ledger_hits:
+            source = str(hit.get("source") or "-")
+            layer = str(hit.get("layer") or "")
+            tag = f"[{layer}]" if layer else ""
+            lines.append(
+                f"- {tag}[{hit.get('kind')}][v{int(hit.get('version') or 1)}] "
+                f"{hit.get('text')}（scope={hit.get('scope')}，来源={source}）"
+            )
+    if transcript_hits:
+        lines.append("## L4 旧轮次命中（本线旧对话，只读）")
+        for hit in transcript_hits:
+            who = "他" if hit.get("role") == "user" else "我"
+            when = _fmt_ts(hit.get("ts"))
+            lines.append(f"- [{when} · {who}] {_short(hit.get('text'), 260)}")
+    if legacy_hits:
+        lines.append("## 旧记忆 L3 / 坐标（只读）")
+        for hit in legacy_hits:
             source = str(hit.get("source") or "-")
             lines.append(
-                f"- [{hit.get('kind')}][v{int(hit.get('version') or 1)}] "
-                f"{hit.get('text')}（scope={hit.get('scope')}，来源={source}）"
+                f"- [{hit.get('kind')}] {_short(hit.get('text'), 240)}（来源={source}）"
             )
     card_block = build_capsule_cards_block(cards)
     if card_block:
-        lines.append("")
-        lines.append(card_block)
-    text = "\n".join(lines).strip()
-    return text[:max_chars] if len(text) > max_chars else text
+        lines.extend(["", *card_block.splitlines()])
+
+    out: list[str] = []
+    used = 0
+    for line in lines:
+        add = len(line) + (1 if out else 0)
+        if used + add <= max_chars:
+            out.append(line)
+            used += add
+            continue
+        remain = max_chars - used - (1 if out else 0)
+        if remain >= 24:
+            piece = line if len(line) <= remain else line[: remain - 1] + "…"
+            out.append(piece)
+        break
+    return "\n".join(out).strip()[:max_chars]
 
 
 __all__ = [

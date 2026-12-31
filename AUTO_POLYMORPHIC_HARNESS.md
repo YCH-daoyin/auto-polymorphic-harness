@@ -1,10 +1,10 @@
 # Auto-Polymorphic Harness（JiuwenSwarm fork）
 
-> 状态：`v0.2.12-alpha.2` 公开 alpha 快照。基于 JiuwenSwarm / WorkSwarm `0.2.12.alpha1`（Apache-2.0），上游仓库：https://github.com/openJiuwen-ai/jiuwenswarm 。
+> 状态：`v0.2.12-alpha.3` 公开 alpha 快照。基于 JiuwenSwarm / WorkSwarm `0.2.12.alpha1`（Apache-2.0），上游仓库：https://github.com/openJiuwen-ai/jiuwenswarm 。
 
 ## 来源与修改声明
 
-本仓库是 upstream 的修改版（modified distribution），不是上游官方发布。主要修改：新增入口元 LLM 四态路由、请求级执行 profile、任务账本、Design 隐藏会话回流、路由实时探针，并修复陪伴轮历史写入与元 LLM 判定权威性问题。当前快照另含项目作用域与会话分段、技能按需动态加载、Memory V3（Phase 1 line 休眠胶囊与唤醒装载 + Phase 2 作用域化台账与召回：独立 `ledger.sqlite3`、scope 必填 fail-closed、读/写权限矩阵与审计、`memory_v3_recall` 工具与 `mozi.line_recall` 自动召回附件）、实时 TTS 口型与隐缠序世界桥。原许可证见 `LICENSE`；上游版权与许可声明由上游 LICENSE 保留。实验性 alpha，不提供官方支持。
+本仓库是 upstream 的修改版（modified distribution），不是上游官方发布。主要修改：新增入口元 LLM 四态路由、请求级执行 profile、任务账本、Design 隐藏会话回流、路由实时探针，并修复陪伴轮历史写入与元 LLM 判定权威性问题。当前快照另含项目作用域与会话分段、技能按需动态加载、Memory V3（Phase 1 line 休眠胶囊与唤醒装载 + Phase 2 作用域化台账与召回 + Phase 3 L4 旧轮次检索与旧记忆 L3/L0 只读接入：独立 `ledger.sqlite3`、scope 必填 fail-closed、读/写权限矩阵与审计、`memory_v3_recall` 工具与 `mozi.line_recall` 自动召回附件）、实时 TTS 口型与隐缠序世界桥。原许可证见 `LICENSE`；上游版权与许可声明由上游 LICENSE 保留。实验性 alpha，不提供官方支持。
 
 ## 这是什么
 
@@ -27,6 +27,7 @@
 - **可观测路由**：侧栏实时探针消费 `chat.route` / `chat.route.step`，按真实执行步骤点亮分支；可关闭。
 - **可配置形态**：`MOZI_PROFILE_PATH` / `workspace/mozi_profile.json` 配置文件可覆盖助手名称、称呼、人设句、侧栏标签；前端形态集中在 `companionUiProfile.ts`。
 - **作用域化记忆（Memory V3 Phase 2）**：`<profile>/memory_v3/{lines,capsules,ledger}.sqlite3` 物理分库；每次召回必须显式 `scope`（`companion` 或 `project:<line_id>`），缺省/越界 fail-closed 并记审计；陪伴线只出胶囊卡片不出项目正文，项目线只读本线 L2 与陪伴线坐标/偏好；`memory_v3_recall` 工具与 `mozi.line_recall` 自动召回附件把命中注入提示词。
+- **L4 旧轮次与旧记忆接入（Memory V3 Phase 3）**：按线增量索引绑定会话的 `history.jsonl` 语义轮次（`transcript_entries` / `transcript_sync_state`，含已压缩出上下文的旧轮次）；只读桥接旧 `workspace/memory/memory.db` 的 L3（原话 `utterance` 不入 L3）与工作区 L0 坐标文件（SOUL/IDENTITY/USER/relation_profile）；召回块新增「L4 旧轮次命中」「旧记忆 L3 / 坐标」两节，`recall_events` 记录 `l4_hits / legacy_hits`。
 
 ## 快速开始（草案）
 
@@ -67,6 +68,7 @@ jiuwenswarm-start --name dev all
 - `jiuwenswarm/server/runtime/design_bridge.py`：design handoff 桥
 - `jiuwenswarm/server/agent_ws_server.py`：入口分流、profile override、探针事件
 - `jiuwenswarm/common/memory_v3/`：line 管理、休眠胶囊与唤醒装载（Phase 1）+ 作用域化台账与召回（Phase 2：`recall.py`、`store.py`）
+- `jiuwenswarm/common/memory_v3/transcript.py` / `legacy.py`：L4 旧轮次索引、旧记忆 L3/L0 只读桥（Phase 3）
 - `jiuwenswarm/agents/harness/common/tools/memory_v3_tools.py`：`memory_v3_recall` 会话绑定召回工具
 - `jiuwenswarm/agents/harness/common/rails/runtime_prompt_rail.py`：`mozi.line_wakeup` / `mozi.line_recall` 提示词附件
 - `jiuwenswarm/server/runtime/project_scope.py` + `rails/project_scope_rail.py`：项目作用域与会话分段
@@ -77,7 +79,7 @@ jiuwenswarm-start --name dev all
 - 实验性发布，不提供企业支持；接口可能变动。
 - design 仍依赖隐藏 `team.design` 会话与 DesignerAdapter。
 - 个人形态/头像资产/文档仍在继续拆分，公开版不应默认携带个人设定与私人素材。
-- 仅在单模型环境验证；Memory V3 已做到 line 管理/休眠胶囊/唤醒装载（Phase 1）与作用域化台账/召回（Phase 2 核心与接线）；胶囊正文展开仍只支持显式借用，未做跨线正文借用。
+- 仅在单模型环境验证；Memory V3 已做到 line 管理/休眠胶囊/唤醒装载（Phase 1）、作用域化台账/召回（Phase 2）与 L4 旧轮次 + 旧记忆 L3/L0 接入（Phase 3）；L4 只索引当前 `history.jsonl`，未索引轮转归档 `history.*.jsonl.gz`；胶囊正文展开仍只支持显式借用，未做跨线正文借用。
 
 ## License 与归属
 

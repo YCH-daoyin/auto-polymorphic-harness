@@ -76,6 +76,15 @@ def main() -> None:
     events_parser = sub.add_parser("recall-events", help="show recent recall audit events")
     events_parser.add_argument("--limit", type=int, default=20)
 
+    index_parser = sub.add_parser("index", help="incrementally index a line's L4 transcripts")
+    index_parser.add_argument("line_id")
+    index_parser.add_argument("--max-sessions", type=int, default=6)
+
+    l4_search_parser = sub.add_parser("l4-search", help="search a line's indexed L4 rounds")
+    l4_search_parser.add_argument("line_id")
+    l4_search_parser.add_argument("query")
+    l4_search_parser.add_argument("--limit", type=int, default=5)
+
     args = parser.parse_args()
     if args.command == "lines":
         _print(memory_v3.list_lines())
@@ -139,6 +148,16 @@ def main() -> None:
         from jiuwenswarm.common.memory_v3 import store
 
         _print(store.list_recall_events(limit=args.limit))
+    elif args.command == "index":
+        from jiuwenswarm.common.memory_v3 import store, transcript
+
+        stats = transcript.sync_line_transcripts(args.line_id, max_sessions=args.max_sessions)
+        _print({"line_id": args.line_id, "stats": stats,
+                "entries": store.count_transcript_entries(args.line_id)})
+    elif args.command == "l4-search":
+        from jiuwenswarm.common.memory_v3 import transcript
+
+        _print(transcript.search_line_transcripts(args.line_id, args.query, limit=args.limit))
 
 
 if __name__ == "__main__":

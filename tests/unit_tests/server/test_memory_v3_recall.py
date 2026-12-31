@@ -12,6 +12,7 @@ import json
 import pytest
 
 from jiuwenswarm.common import memory_v3
+from jiuwenswarm.common.memory_v3 import legacy as v3_legacy
 from jiuwenswarm.common.memory_v3 import paths as v3_paths
 from jiuwenswarm.common.memory_v3 import recall as v3_recall
 from jiuwenswarm.common.memory_v3 import service, store
@@ -21,6 +22,8 @@ from jiuwenswarm.common.memory_v3 import service, store
 def v3_env(tmp_path, monkeypatch):
     root = tmp_path / "profile" / "memory_v3"
     monkeypatch.setattr(v3_paths, "memory_v3_dir", lambda: root)
+    # Phase 3: keep the legacy L3/L0 bridge isolated from the real workspace.
+    monkeypatch.setattr(v3_legacy, "workspace_dir", lambda: tmp_path / "workspace")
     service.reset_sweep_throttle()
     yield root
     service.reset_sweep_throttle()
