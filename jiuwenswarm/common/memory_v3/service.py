@@ -590,7 +590,21 @@ async def generate_capsule(
     draft = await _generate_capsule_draft(
         line, rounds, compact_summary, reason=reason, text=text, llm=llm,
     )
-    capsule = _persist_capsule_draft(line, draft, session_ids, now=ts)
+    draft = _apply_forget_filter_to_draft(line_id, draft)
+    capsule = _persist_capsule_draft(line, draft, session_ids, now=ts, sync_ledger=False)
+    try:
+        # Phase 5: capsule pointers replay through the LLM merge judge so a
+        # repeated fact supersedes instead of piling up, and forgotten facts stay out.
+        from .recall import sync_capsule_pointers_merged
+
+        sync_result = await sync_capsule_pointers_merged(line_id, capsule, llm=llm, now=ts)
+        _log_info(
+            "[MemoryV3] capsule pointers synced line=%s rev=%s written=%s deduped=%s superseded=%s",
+            line_id, capsule.get("rev"), sync_result.get("written"),
+            sync_result.get("deduped"), sync_result.get("superseded"),
+        )
+    except Exception as exc:  # noqa: BLE001 - ledger sync must never fail capsule generation
+        _log_warning("[MemoryV3] capsule ledger merge failed line=%s error=%s", line_id, type(exc).__name__)
     _log_info(
         "[MemoryV3] capsule generated line=%s capsule=%s rev=%s pointers=%s open_threads=%s",
         line_id, capsule["capsule_id"], capsule["rev"], draft["pointers_count"], len(draft["open_threads"]),
@@ -598,8 +612,30 @@ async def generate_capsule(
     return capsule
 
 
+def _apply_forget_filter_to_draft(line_id: str, draft: dict[str, Any]) -> dict[str, Any]:
+    """Phase 5: drop pointers matching forgotten entries and refresh counts."""
+    try:
+        from .maintenance import drop_forgotten_pointers
+
+        kept, dropped = drop_forgotten_pointers(line_id, list(draft.get("pointers") or []))
+        if not dropped:
+            return draft
+        out = dict(draft)
+        out["pointers"] = kept
+        out["pointers_count"] = len(kept)
+        out["decisions_count"] = sum(
+            1 for p in kept
+            if isinstance(p, dict) and str(p.get("kind") or "").strip().lower() == "decision"
+        )
+        _log_info("[MemoryV3] capsule draft dropped %d forgotten pointer(s) line=%s", dropped, line_id)
+        return out
+    except Exception:  # noqa: BLE001 - filter is best-effort
+        return draft
+
+
 def _persist_capsule_draft(
     line: dict[str, Any], draft: dict[str, Any], session_ids: list[str], *, now: float,
+    sync_ledger: bool = True,
 ) -> dict[str, Any]:
     line_id = str(line["line_id"])
     rev = int(line.get("capsule_rev") or 0) + 1
@@ -622,6 +658,8 @@ def _persist_capsule_draft(
         now=now,
     )
     store.update_line(line_id, now=now, capsule_rev=rev)
+    if not sync_ledger:
+        return capsule
     try:
         # Phase 2: capsule pointers become the line's L2 ledger entries. The
         # capsule itself remains a pointer record; bodies stay out of L3.
@@ -923,6 +961,7 @@ def _fallback_capsule_for_line(
     draft = _fallback_draft(line, rounds, text)
     if compact:
         draft["summary"] = compact[:1500]
+    draft = _apply_forget_filter_to_draft(line_id, draft)
     capsule = _persist_capsule_draft(line, draft, session_ids, now=ts)
     _log_info(
         "[MemoryV3] capsule (fallback) generated line=%s capsule=%s rev=%s",

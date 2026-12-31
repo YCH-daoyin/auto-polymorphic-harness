@@ -19,7 +19,18 @@ from .recall import (
     remember,
     scope_of_line,
     sync_capsule_pointers,
+    sync_capsule_pointers_merged,
     backfill_capsule_pointers,
+)
+from .maintenance import (
+    apply_candidates,
+    consolidate_scope,
+    decide_merges,
+    forget_entry,
+    revoke_entry,
+    state_expires_at,
+    state_ttl_seconds,
+    supersede_entry,
 )
 from .service import (
     AUTO_RECALL_BLOCK_MAX_CHARS,
@@ -67,6 +78,9 @@ __all__ = [
     "SECTION_TYPE_WAKEUP", "SECTION_TYPE_RECALL", "SECTION_TYPE_CAPSULE_CARDS",
     "ALLOWED_SECTION_TYPES",
     "project_scope", "scope_of_line", "recall", "remember", "sync_capsule_pointers", "backfill_capsule_pointers",
+    "sync_capsule_pointers_merged",
+    "forget_entry", "revoke_entry", "supersede_entry", "apply_candidates", "decide_merges",
+    "consolidate_scope", "state_ttl_seconds", "state_expires_at",
     "build_capsule_cards_block", "build_recall_block",
     "sync_line_transcripts", "search_line_transcripts", "search_legacy_l3", "l0_coordinates",
 ]

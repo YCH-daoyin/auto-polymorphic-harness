@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import time
 
 from jiuwenswarm.common import memory_v3
 
@@ -88,6 +89,34 @@ def main() -> None:
     backfill_parser = sub.add_parser("backfill", help="replay stored capsules into the line's L2 ledger")
     backfill_parser.add_argument("line_id")
 
+    forget_parser = sub.add_parser("forget", help="truly delete a ledger entry (tombstone + capsule purge)")
+    forget_parser.add_argument("entry_id")
+    forget_parser.add_argument("--session-id", default="")
+    forget_parser.add_argument("--line-id", default="")
+    forget_parser.add_argument("--reason", default="")
+
+    revoke_parser = sub.add_parser("revoke", help="keep text but mark a ledger entry revoked")
+    revoke_parser.add_argument("entry_id")
+    revoke_parser.add_argument("--session-id", default="")
+    revoke_parser.add_argument("--line-id", default="")
+    revoke_parser.add_argument("--reason", default="")
+
+    supersede_parser = sub.add_parser("supersede", help="replace an entry with new evidence (v+1 chain)")
+    supersede_parser.add_argument("old_entry_id")
+    supersede_parser.add_argument("kind")
+    supersede_parser.add_argument("text")
+    supersede_parser.add_argument("--session-id", default="")
+    supersede_parser.add_argument("--line-id", default="")
+    supersede_parser.add_argument("--source", default="")
+    supersede_parser.add_argument("--reason", default="")
+
+    consolidate_parser = sub.add_parser("consolidate", help="backfill state TTL + LLM merge of duplicates")
+    consolidate_parser.add_argument("scope")
+    consolidate_parser.add_argument("--dry-run", action="store_true")
+
+    gov_parser = sub.add_parser("governance-events", help="show recent forget/revoke/supersede audit events")
+    gov_parser.add_argument("--limit", type=int, default=20)
+
     args = parser.parse_args()
     if args.command == "lines":
         _print(memory_v3.list_lines())
@@ -120,6 +149,7 @@ def main() -> None:
             query=args.query,
             status=None if args.all_status else "active",
             limit=args.limit,
+            now=time.time(),
         )
         _print(entries)
     elif args.command == "remember":
@@ -169,6 +199,33 @@ def main() -> None:
         result["ledger_entries"] = len(store.list_ledger_entries(
             memory_v3.project_scope(args.line_id), limit=500))
         _print(result)
+    elif args.command == "forget":
+        from jiuwenswarm.common.memory_v3 import maintenance
+
+        _print(maintenance.forget_entry(
+            args.entry_id, session_id=args.session_id, line_id=args.line_id, reason=args.reason,
+        ))
+    elif args.command == "revoke":
+        from jiuwenswarm.common.memory_v3 import maintenance
+
+        _print(maintenance.revoke_entry(
+            args.entry_id, session_id=args.session_id, line_id=args.line_id, reason=args.reason,
+        ))
+    elif args.command == "supersede":
+        from jiuwenswarm.common.memory_v3 import maintenance
+
+        _print(maintenance.supersede_entry(
+            args.old_entry_id, args.kind, args.text, session_id=args.session_id,
+            line_id=args.line_id, source=args.source, reason=args.reason,
+        ))
+    elif args.command == "consolidate":
+        from jiuwenswarm.common.memory_v3 import maintenance
+
+        _print(asyncio.run(maintenance.consolidate_scope(args.scope, dry_run=args.dry_run)))
+    elif args.command == "governance-events":
+        from jiuwenswarm.common.memory_v3 import store
+
+        _print(store.list_governance_events(limit=args.limit))
 
 
 if __name__ == "__main__":

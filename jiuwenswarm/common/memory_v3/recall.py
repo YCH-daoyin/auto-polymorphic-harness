@@ -45,6 +45,14 @@ def _now(now: float | None = None) -> float:
     return float(now if now is not None else time.time())
 
 
+def _resolve_expires_at(kind: str, now: float, explicit: float | None) -> float | None:
+    try:
+        from . import maintenance
+        return maintenance.state_expires_at(kind, now=now, explicit=explicit)
+    except Exception:
+        return explicit
+
+
 def _log_warning(message: str, *args: Any) -> None:
     try:
         from openjiuwen.core.common.logging import logger as common_logger
@@ -301,7 +309,7 @@ def recall(
                     query=query_text, now=ts,
                 )
             hits = store.list_ledger_entries(
-                COMPANION_SCOPE, kinds=kinds, query=query_text, limit=limit,
+                COMPANION_SCOPE, kinds=kinds, query=query_text, limit=limit, now=ts,
             )
             # Phase 3: legacy L3 total ledger + L0 coordinate block (read-only).
             hits.extend(_legacy_merge(kinds, min(3, limit)))
@@ -312,7 +320,7 @@ def recall(
             kinds = list(PROJECT_FROM_COMPANION_KINDS)
             effective_scopes = [COMPANION_SCOPE]
             hits = store.list_ledger_entries(
-                COMPANION_SCOPE, kinds=kinds, query=query_text, limit=limit,
+                COMPANION_SCOPE, kinds=kinds, query=query_text, limit=limit, now=ts,
             )
             hits.extend(_legacy_merge(kinds, min(2, limit)))
             hits.extend(_l0_merge(min(2, limit)))
@@ -332,13 +340,13 @@ def recall(
         kinds = list(L2_KINDS)
         effective_scopes = [target_scope, COMPANION_SCOPE]
         hits = store.list_ledger_entries(
-            target_scope, kinds=kinds, query=query_text, limit=limit,
+            target_scope, kinds=kinds, query=query_text, limit=limit, now=ts,
         )
         remain = max(0, int(limit) - len(hits))
         if remain:
             companion_hits = store.list_ledger_entries(
                 COMPANION_SCOPE, kinds=PROJECT_FROM_COMPANION_KINDS,
-                query=query_text, limit=remain,
+                query=query_text, limit=remain, now=ts,
             )
             for hit in companion_hits:
                 hit["read_only"] = True
@@ -363,6 +371,7 @@ def recall(
             except Exception as exc:  # noqa: BLE001 - L4 search must never fail recall
                 _log_warning("[MemoryV3] L4 transcript recall failed: %s", type(exc).__name__)
 
+    hits = _maintain_hits(hits, now=ts)
     result["ok"] = True
     result["scope"] = target_scope
     result["scope_filter"]["kinds"] = kinds
@@ -385,10 +394,15 @@ def remember(
     source_scope: str = "",
     explicit_signal: bool = False,
     supersedes: str = "",
+    expires_at: float | None = None,
     meta: dict[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Write one ledger entry through the write-back gate (defense #4)."""
+    """Write one ledger entry through the write-back gate (defense #4).
+
+    Phase 5: ``state`` entries get an ``expires_at`` TTL (unless explicit);
+    superseding an entry records ``superseded_by`` on the old row.
+    """
     result: dict[str, Any] = {"ok": False, "error": "", "entry": None, "deduped": False}
     scope_value = str(scope or "").strip()
     kind_value = str(kind or "").strip().lower()
@@ -457,7 +471,6 @@ def remember(
             return result
         version = int(old.get("version") or 1) + 1
         supersedes_id = str(old["entry_id"])
-        store.mark_ledger_entry_status(supersedes_id, "superseded", now=ts)
 
     entry = store.insert_ledger_entry(
         scope=target_scope,
@@ -467,9 +480,13 @@ def remember(
         source_scope=effective_source_scope,
         version=version,
         supersedes=supersedes_id,
+        expires_at=_resolve_expires_at(kind_value, ts, expires_at),
         meta=meta,
         now=ts,
     )
+    if supersedes_id:
+        store.update_ledger_entry(supersedes_id, status="superseded",
+                                  superseded_by=str(entry["entry_id"]), now=ts)
     result["ok"] = True
     result["entry"] = entry
     return result
@@ -484,6 +501,27 @@ def sync_capsule_pointers(line_id: str, capsule: dict[str, Any]) -> int:
     capsule_id = str(capsule.get("capsule_id") or "")
     version = int(capsule.get("rev") or 1)
     inserted = 0
+    tombstones: list[dict[str, Any]] = []
+    revoked_rows: list[dict[str, Any]] = []
+    try:
+        from . import maintenance as _maint
+        tombstones = store.list_tombstones(scope)
+        revoked_rows = store.list_ledger_entries(scope, status="revoked", limit=300)
+    except Exception:  # noqa: BLE001 - tombstone filter is best-effort
+        _maint = None  # type: ignore[assignment]
+
+    def _forgotten(text: str) -> bool:
+        if _maint is None:
+            return False
+        try:
+            if tombstones and _maint.is_forgotten(scope, text, tombstones=tombstones):
+                return True
+            if revoked_rows and _maint.is_revoked(scope, text, entries=revoked_rows):
+                return True
+            return False
+        except Exception:
+            return False
+
     for item in list(capsule.get("pointers") or []):
         if isinstance(item, dict):
             raw_kind = str(item.get("kind") or "note").strip().lower()
@@ -494,6 +532,8 @@ def sync_capsule_pointers(line_id: str, capsule: dict[str, Any]) -> int:
         text = " ".join(str(raw_text or "").split())[:_MAX_ENTRY_CHARS]
         if not text:
             continue
+        if _forgotten(text):
+            continue
         if store.find_active_ledger_entry(scope, kind, text) is not None:
             continue
         store.insert_ledger_entry(
@@ -503,10 +543,46 @@ def sync_capsule_pointers(line_id: str, capsule: dict[str, Any]) -> int:
             source=f"capsule:{capsule_id}",
             source_scope=scope,
             version=version,
+            expires_at=_resolve_expires_at(kind, _now(), None),
             meta={"capsule_id": capsule_id, "rev": version},
         )
         inserted += 1
     return inserted
+
+
+async def sync_capsule_pointers_merged(
+    line_id: str, capsule: dict[str, Any], *, llm: Any = None, now: float | None = None,
+) -> dict[str, Any]:
+    """Phase 5: replay capsule pointers with LLM-judged semantic merge."""
+    lid = str(line_id or "").strip()
+    if not lid or not isinstance(capsule, dict):
+        return {"scope": "", "written": 0, "deduped": 0, "superseded": 0, "entries": []}
+    scope = project_scope(lid)
+    capsule_id = str(capsule.get("capsule_id") or "")
+    candidates: list[dict[str, str]] = []
+    for item in list(capsule.get("pointers") or []):
+        if isinstance(item, dict):
+            raw_kind = str(item.get("kind") or "note").strip().lower()
+            raw_text = item.get("text")
+        else:
+            raw_kind, raw_text = "note", item
+        kind = raw_kind if raw_kind in L2_KINDS else "note"
+        text = " ".join(str(raw_text or "").split())[:_MAX_ENTRY_CHARS]
+        if not text:
+            continue
+        candidates.append({"kind": kind, "text": text})
+    if not candidates:
+        return {"scope": scope, "written": 0, "deduped": 0, "superseded": 0, "entries": []}
+    try:
+        from . import maintenance
+        return await maintenance.apply_candidates(
+            scope, candidates, source=f"capsule:{capsule_id}", source_scope=scope,
+            line_id=lid, llm=llm, now=now,
+        )
+    except Exception as exc:  # noqa: BLE001 - ledger replay must never fail capsule generation
+        _log_warning("[MemoryV3] capsule pointer merge failed line=%s error=%s", lid, type(exc).__name__)
+        inserted = sync_capsule_pointers(lid, capsule)
+        return {"scope": scope, "written": inserted, "deduped": 0, "superseded": 0, "entries": []}
 
 
 def backfill_capsule_pointers(line_id: str) -> dict[str, int]:
@@ -529,6 +605,49 @@ def backfill_capsule_pointers(line_id: str) -> dict[str, int]:
     for capsule in capsules:
         inserted += sync_capsule_pointers(lid, capsule)
     return {"capsules": len(capsules), "inserted": inserted}
+
+
+def _maintain_hits(hits: list[dict[str, Any]], *, now: float) -> list[dict[str, Any]]:
+    """Phase 5: drop forgotten/expired hits and merge synonymous active rows.
+
+    Keeps the highest-version row per (scope, normalized text); legacy/L0 hits
+    are read-only views and pass through untouched.
+    """
+    try:
+        from . import maintenance
+    except Exception:  # pragma: no cover
+        maintenance = None  # type: ignore[assignment]
+    tomb_cache: dict[str, list[dict[str, Any]]] = {}
+    out: list[dict[str, Any]] = []
+    index: dict[tuple[str, str], int] = {}
+    for hit in hits:
+        if str(hit.get("layer") or "") in {"l3_legacy", "l0"}:
+            out.append(hit)
+            continue
+        scope = str(hit.get("scope") or "")
+        if scope and maintenance is not None:
+            if scope not in tomb_cache:
+                try:
+                    tomb_cache[scope] = store.list_tombstones(scope)
+                except Exception:
+                    tomb_cache[scope] = []
+            if tomb_cache[scope] and maintenance.is_forgotten(
+                scope, hit.get("text"), tombstones=tomb_cache[scope],
+            ):
+                continue
+        norm = maintenance.norm_text(hit.get("text")) if maintenance is not None else ""
+        if not norm:
+            out.append(hit)
+            continue
+        key = (scope, norm)
+        if key in index:
+            pos = index[key]
+            if int(hit.get("version") or 1) > int(out[pos].get("version") or 1):
+                out[pos] = hit
+            continue
+        index[key] = len(out)
+        out.append(hit)
+    return out
 
 
 def _gate_hits(result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -619,8 +738,14 @@ def build_recall_block(result: dict[str, Any], *, max_chars: int = _MAX_RECALL_B
             source = str(hit.get("source") or "-")
             layer = str(hit.get("layer") or "")
             tag = f"[{layer}]" if layer else ""
+            version = int(hit.get("version") or 1)
+            # Phase 5: keep the supersede chain evidence (v2←v1) in the block.
+            if str(hit.get("supersedes") or "").strip() and version > 1:
+                ver_label = f"v{version}←v{version - 1}"
+            else:
+                ver_label = f"v{version}"
             lines.append(
-                f"- {tag}[{hit.get('kind')}][v{int(hit.get('version') or 1)}] "
+                f"- {tag}[{hit.get('kind')}][{ver_label}] "
                 f"{hit.get('text')}（scope={hit.get('scope')}，来源={source}）"
             )
     if transcript_hits:
@@ -661,6 +786,6 @@ __all__ = [
     "SECTION_TYPE_WAKEUP", "SECTION_TYPE_RECALL", "SECTION_TYPE_CAPSULE_CARDS",
     "ALLOWED_SECTION_TYPES", "RECALL_BLOCK_MAX_CHARS",
     "project_scope", "scope_of_line", "recall", "remember", "sync_capsule_pointers",
-    "backfill_capsule_pointers",
+    "sync_capsule_pointers_merged", "backfill_capsule_pointers",
     "build_capsule_cards_block", "build_recall_block",
 ]

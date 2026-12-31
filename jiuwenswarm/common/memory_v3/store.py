@@ -120,6 +120,8 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
     status TEXT NOT NULL DEFAULT 'active',
     version INTEGER NOT NULL DEFAULT 1,
     supersedes TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT NOT NULL DEFAULT '',
+    expires_at REAL,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     meta_json TEXT NOT NULL DEFAULT '{}'
@@ -127,6 +129,27 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
 CREATE INDEX IF NOT EXISTS idx_ledger_scope_status
     ON ledger_entries(scope, status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ledger_scope_kind ON ledger_entries(scope, kind);
+CREATE TABLE IF NOT EXISTS forgotten_entries (
+    tombstone_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    text TEXT NOT NULL,
+    text_norm TEXT NOT NULL,
+    source_entry_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_forgotten_scope ON forgotten_entries(scope, created_at DESC);
+CREATE TABLE IF NOT EXISTS governance_events (
+    event_id TEXT PRIMARY KEY,
+    action TEXT NOT NULL,
+    entry_id TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    caller_scope TEXT NOT NULL DEFAULT '',
+    ok INTEGER NOT NULL DEFAULT 0,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_governance_created ON governance_events(created_at DESC);
 CREATE TABLE IF NOT EXISTS recall_events (
     recall_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL DEFAULT '',
@@ -193,6 +216,10 @@ def _ledger_conn() -> Iterator[sqlite3.Connection]:
         _ensure_columns(conn, "recall_events", {
             "l4_hits": "INTEGER NOT NULL DEFAULT 0",
             "legacy_hits": "INTEGER NOT NULL DEFAULT 0",
+        })
+        _ensure_columns(conn, "ledger_entries", {
+            "superseded_by": "TEXT NOT NULL DEFAULT ''",
+            "expires_at": "REAL",
         })
         yield conn
 
@@ -474,6 +501,8 @@ def insert_ledger_entry(
     status: str = "active",
     version: int = 1,
     supersedes: str = "",
+    superseded_by: str = "",
+    expires_at: float | None = None,
     meta: dict[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -485,12 +514,14 @@ def insert_ledger_entry(
             """
             INSERT INTO ledger_entries (
                 entry_id, owner, scope, kind, text, source, source_scope,
-                status, version, supersedes, created_at, updated_at, meta_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, version, supersedes, superseded_by, expires_at,
+                created_at, updated_at, meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 eid, str(owner), scope_value, str(kind), str(text), str(source),
                 str(source_scope), str(status), int(version), str(supersedes),
+                str(superseded_by), (float(expires_at) if expires_at is not None else None),
                 ts, ts, json.dumps(meta or {}, ensure_ascii=False),
             ),
         )
@@ -548,10 +579,14 @@ def list_ledger_entries(
     query: str = "",
     status: str | None = "active",
     limit: int = 50,
+    now: float | None = None,
+    include_expired: bool = False,
 ) -> list[dict[str, Any]]:
     """List ledger entries for one scope; ``query`` is matched loosely in Python.
 
     ``scope`` is mandatory (fail-closed); there is no "all scopes" query.
+    Phase 5: ``state`` entries carry ``expires_at``; when ``now`` is given,
+    expired rows are excluded unless ``include_expired=True``.
     """
     scope_value = _require_scope(scope)
     sql = "SELECT * FROM ledger_entries WHERE scope = ?"
@@ -563,6 +598,12 @@ def list_ledger_entries(
     with _ledger_conn() as conn:
         rows = conn.execute(sql, params).fetchall()
     entries = [_row_to_ledger_entry(r) for r in rows if r is not None]
+    if now is not None and not include_expired:
+        ts = float(now)
+        entries = [
+            e for e in entries
+            if e.get("expires_at") is None or float(e.get("expires_at") or 0.0) > ts
+        ]
     if kinds:
         allowed = {str(k) for k in kinds}
         entries = [e for e in entries if str(e.get("kind")) in allowed]
@@ -586,6 +627,146 @@ def mark_ledger_entry_status(entry_id: str, status: str, *, now: float | None = 
             (str(status), ts, str(entry_id)),
         )
     return get_ledger_entry(entry_id)
+
+
+_LEDGER_UPDATABLE = (
+    "kind", "text", "status", "version", "supersedes", "superseded_by",
+    "expires_at", "meta_json",
+)
+
+
+def update_ledger_entry(
+    entry_id: str, *, now: float | None = None, **fields: Any,
+) -> dict[str, Any] | None:
+    """Update whitelisted ledger fields (Phase 5 governance + maintenance)."""
+    ts = _now(now)
+    sets: list[str] = []
+    params: list[Any] = []
+    for key, value in fields.items():
+        if key not in _LEDGER_UPDATABLE:
+            continue
+        if key == "meta_json" and not isinstance(value, str):
+            value = json.dumps(value or {}, ensure_ascii=False)
+        sets.append(f"{key} = ?")
+        params.append(value)
+    if not sets:
+        return get_ledger_entry(entry_id)
+    sets.append("updated_at = ?")
+    params.append(ts)
+    params.append(str(entry_id))
+    with _ledger_conn() as conn:
+        conn.execute(
+            f"UPDATE ledger_entries SET {', '.join(sets)} WHERE entry_id = ?",
+            params,
+        )
+    return get_ledger_entry(entry_id)
+
+
+def delete_ledger_entry(entry_id: str) -> bool:
+    with _ledger_conn() as conn:
+        cur = conn.execute("DELETE FROM ledger_entries WHERE entry_id = ?", (str(entry_id),))
+        return cur.rowcount > 0
+
+
+def count_ledger_entries(scope: str, *, status: str | None = "active") -> int:
+    scope_value = _require_scope(scope)
+    sql = "SELECT COUNT(*) FROM ledger_entries WHERE scope = ?"
+    params: list[Any] = [scope_value]
+    if status is not None:
+        sql += " AND status = ?"
+        params.append(str(status))
+    with _ledger_conn() as conn:
+        row = conn.execute(sql, params).fetchone()
+    return int(row[0]) if row else 0
+
+
+# ── Phase 5: forget tombstones + governance audit ────────────────────────────
+
+def add_tombstone(
+    scope: str, text: str, text_norm: str, *,
+    source_entry_id: str = "", reason: str = "", now: float | None = None,
+) -> dict[str, Any]:
+    scope_value = _require_scope(scope)
+    tid = f"fg_{uuid.uuid4().hex[:12]}"
+    ts = _now(now)
+    with _ledger_conn() as conn:
+        conn.execute(
+            "INSERT INTO forgotten_entries (tombstone_id, scope, text, text_norm, "
+            "source_entry_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tid, scope_value, str(text), str(text_norm), str(source_entry_id), str(reason), ts),
+        )
+    return {
+        "tombstone_id": tid, "scope": scope_value, "text": str(text),
+        "text_norm": str(text_norm), "source_entry_id": str(source_entry_id),
+        "reason": str(reason), "created_at": ts,
+    }
+
+
+def list_tombstones(scope: str, *, limit: int = 200) -> list[dict[str, Any]]:
+    scope_value = _require_scope(scope)
+    with _ledger_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM forgotten_entries WHERE scope = ? ORDER BY created_at DESC LIMIT ?",
+            (scope_value, int(limit)),
+        ).fetchall()
+    return [{key: row[key] for key in row.keys()} for row in rows]
+
+
+def log_governance_event(
+    *,
+    action: str,
+    entry_id: str = "",
+    scope: str = "",
+    caller_scope: str = "",
+    ok: bool = False,
+    detail: str = "",
+    now: float | None = None,
+) -> str:
+    eid = f"gov_{uuid.uuid4().hex[:12]}"
+    with _ledger_conn() as conn:
+        conn.execute(
+            "INSERT INTO governance_events (event_id, action, entry_id, scope, "
+            "caller_scope, ok, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                eid, str(action), str(entry_id), str(scope), str(caller_scope),
+                1 if ok else 0, str(detail)[:500], _now(now),
+            ),
+        )
+    return eid
+
+
+def list_governance_events(limit: int = 20) -> list[dict[str, Any]]:
+    with _ledger_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM governance_events ORDER BY created_at DESC, event_id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = {key: row[key] for key in row.keys()}
+        item["ok"] = bool(item.get("ok"))
+        out.append(item)
+    return out
+
+
+def update_capsule_pointers(capsule_id: str, pointers: list[Any]) -> dict[str, Any] | None:
+    """Rewrite one capsule's pointers (used when a forgotten entry is purged)."""
+    items = list(pointers or [])
+    pointers_count = len(items)
+    decisions_count = sum(
+        1 for p in items
+        if isinstance(p, dict) and str(p.get("kind") or "").strip().lower() == "decision"
+    )
+    with _capsules_conn() as conn:
+        conn.execute(
+            "UPDATE capsules SET pointers_json = ?, pointers_count = ?, decisions_count = ? "
+            "WHERE capsule_id = ?",
+            (
+                json.dumps(items, ensure_ascii=False), pointers_count, decisions_count,
+                str(capsule_id),
+            ),
+        )
+    return get_capsule(capsule_id)
 
 
 def log_recall_event(

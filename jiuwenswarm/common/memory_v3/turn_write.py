@@ -155,7 +155,7 @@ async def record_turn_ledger(
     reply = str(assistant_text or "").strip()
     if not sid or len(reply) < _TURN_LEDGER_MIN_ASSISTANT_CHARS:
         return {"ok": False, "reason": "too_short", "written": 0, "deduped": 0, "entries": []}
-    from .recall import project_scope, remember
+    from .recall import project_scope
     from .service import resolve_line_for_session
 
     line = resolve_line_for_session(sid)
@@ -168,32 +168,28 @@ async def record_turn_ledger(
         return {"ok": True, "line_id": line_id, "scope": scope,
                 "written": 0, "deduped": 0, "entries": []}
     source = f"turn:{request_id or '-'}"
-    written = 0
-    deduped = 0
+    # Phase 5: LLM merge judge decides duplicate/supersede/new against active
+    # entries; remember() reinforces the same write-back gate per entry.
+    from . import maintenance
+
+    applied = await maintenance.apply_candidates(
+        scope, entries, source=source, source_scope=scope,
+        session_id=sid, line_id=line_id, llm=llm, now=now,
+    )
+    written = int(applied.get("written") or 0)
+    deduped = int(applied.get("deduped") or 0)
+    superseded = int(applied.get("superseded") or 0)
     seen: list[dict[str, str]] = []
-    for entry in entries:
-        result = remember(
-            scope,
-            entry["kind"],
-            entry["text"],
-            session_id=sid,
-            source=source,
-            source_scope=scope,
-            now=now,
-        )
-        if not result.get("ok"):
-            continue
-        seen.append(entry)
-        if result.get("deduped"):
-            deduped += 1
-        else:
-            written += 1
+    for item in applied.get("entries") or []:
+        if isinstance(item, dict):
+            seen.append({"kind": str(item.get("kind") or ""), "text": str(item.get("text") or "")})
     _log_info(
-        "[MemoryV3] turn ledger line=%s source=%s extracted=%d written=%d deduped=%d",
-        line_id, source, len(entries), written, deduped,
+        "[MemoryV3] turn ledger line=%s source=%s extracted=%d written=%d deduped=%d superseded=%d",
+        line_id, source, len(entries), written, deduped, superseded,
     )
     return {"ok": True, "line_id": line_id, "scope": scope,
-            "written": written, "deduped": deduped, "entries": seen}
+            "written": written, "deduped": deduped, "superseded": superseded,
+            "merge_judged": bool(applied.get("merge_judged")), "entries": seen}
 
 
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
