@@ -19,35 +19,16 @@ import uuid
 
 from jiuwenswarm.server.runtime.marketplace.asset_publish_models import PublishIdentity
 from jiuwenswarm.server.runtime.marketplace.hub_publish_client import PublishRequest
+from jiuwenswarm.server.runtime.marketplace.hub_publish_errors import HUB_ERRORS, valid_upload_guidance
 
-_SAFE_ERRORS = frozenset(
+_SAFE_ERRORS = HUB_ERRORS | frozenset(
     {
         "interrupted",
         "upload_timeout",
         "upload_failed",
         "network_error",
-        "unauthorized",
-        "permission_denied",
-        "checksum_required",
-        "checksum_mismatch",
-        "invalid_file_format",
-        "invalid_version",
-        "invalid_plugin_structure",
-        "invalid_plugin_config",
-        "invalid_agent_plugin_manifest",
-        "invalid_agent_plugin_capability",
-        "invalid_agent_mcp",
-        "invalid_manifest_json",
-        "missing_persona",
-        "dangerous_content",
-        "invalid_visibility",
-        "plugin_not_found",
-        "version_conflict",
-        "version_exists",
-        "plugin_name_exists",
-        "plugin_type_immutable",
-        "file_too_large",
-        "rate_limited",
+        "auth_required",
+        "publish_forbidden",
         "artifact_changed",
         "invalid_response",
         "publish_failed",
@@ -91,6 +72,7 @@ def _request_json(request: PublishRequest) -> str:
             "version_desc": request.version_desc,
             "visibility": request.visibility,
             "force": request.force,
+            "transport_profile": request.transport_profile,
         }
     )
 
@@ -124,9 +106,15 @@ def _safe_error(value: dict | None) -> str | None:
         "outcome_unknown",
         "retry_after",
         "message",
+        "detail_key",
+        "detail_params",
     }:
         raise PublishStoreError("invalid_record")
     if not isinstance(value.get("code"), str) or value["code"] not in _SAFE_ERRORS:
+        raise PublishStoreError("invalid_record")
+    if ("detail_key" in value or "detail_params" in value) and not valid_upload_guidance(
+        value["code"], value.get("detail_key"), value.get("detail_params", {})
+    ):
         raise PublishStoreError("invalid_record")
     for name in ("http_status", "retry_after"):
         number = value.get(name)
@@ -440,6 +428,23 @@ class PublishStore:
         with self._lock:
             return self._record(self._operation(scope, operation_id))
 
+    def discard_uncommitted_draft(self, scope: str, draft_id: str) -> Path | None:
+        """Release only a draft that has never become an upload operation."""
+        with self._transaction():
+            draft = self._db.execute(
+                "SELECT * FROM publish_drafts WHERE scope=? AND draft_id=?", (scope, draft_id),
+            ).fetchone()
+            if draft is None:
+                return None
+            operation = self._db.execute(
+                "SELECT 1 FROM publish_operations WHERE scope=? AND draft_id=?", (scope, draft_id),
+            ).fetchone()
+            if operation:
+                return None
+            artifact = _request(draft["request_json"]).artifact_path
+            self._db.execute("DELETE FROM publish_drafts WHERE scope=? AND draft_id=?", (scope, draft_id))
+            return artifact
+
     def records(self, scope: str, kind: str, local_id: str) -> list[dict]:
         with self._lock:
             rows = self._db.execute(
@@ -449,14 +454,15 @@ class PublishStore:
             ).fetchall()
             return [self._record(row) for row in rows]
 
-    def local_status(self, kind: str, local_id: str) -> str:
+    def local_status(self, kind: str, local_id: str, *, scope: str | None = None) -> str:
         """Workspace asset summary only; never expose account-scoped records or IDs."""
         with self._lock:
             rows = self._db.execute(
                 """SELECT o.execution_status, o.result_json FROM publish_operations o
                 JOIN publish_drafts d USING(draft_id)
-                WHERE d.kind=? AND d.local_id=? ORDER BY o.created_at DESC, o.rowid DESC""",
-                (kind, local_id),
+                WHERE d.kind=? AND d.local_id=? AND (? IS NULL OR o.scope=?)
+                ORDER BY o.created_at DESC, o.rowid DESC""",
+                (kind, local_id, scope, scope),
             ).fetchall()
         completed = [
             json.loads(row["result_json"])

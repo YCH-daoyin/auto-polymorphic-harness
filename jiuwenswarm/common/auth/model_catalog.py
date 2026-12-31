@@ -7,8 +7,8 @@
 B3 拆仓时随 shim 收敛退役。
 """
 
-from gateway.auth.model_catalog import *  # noqa: F401,F403
-from gateway.auth.model_catalog import (  # noqa: F401
+from agent_gateway.auth.model_catalog import *  # noqa: F401,F403
+from agent_gateway.auth.model_catalog import (  # noqa: F401
     Any,
     LOGIN_MODEL_SETTINGS_KEY,
     LOGIN_MODEL_SOURCE,
@@ -40,11 +40,13 @@ from gateway.auth.model_catalog import (  # noqa: F401
     is_login_model,
     json,
     list_login_model_entries,
+    list_login_model_entries_bounded,
     logger,
     logging,
     login_model_settings,
     model_whitelist,
     refresh,
+    register_updated_listener,
     resolve_id_token,
     threading,
     time,

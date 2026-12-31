@@ -4,6 +4,7 @@ import { parseTeamHandoff, type TeamHandoff } from '../teamArea/groupChatTimelin
 export interface ParsedTeamEvent {
   type: string;
   messageId: string;
+  teamName?: string;
   fromMember: string;
   toMember?: string;
   content: string;
@@ -11,6 +12,8 @@ export interface ParsedTeamEvent {
   isP2P: boolean;
   isBroadcast: boolean;
   isLeaderToUser: boolean;
+  recipientIsHuman?: boolean;
+  isDisplayProjection?: boolean;
   /** 框架模板消息（调度器交接等）的展示描述；普通消息为 undefined。 */
   handoff?: TeamHandoff;
 }
@@ -51,7 +54,10 @@ export function parseTeamEventMessage(message: Message): ParsedTeamEvent | null 
     return {
       type,
       messageId,
+      teamName: typeof event.team_name === 'string' ? event.team_name : undefined,
       fromMember,
+      recipientIsHuman: event.recipient_is_human === true,
+      isDisplayProjection: event.projection_source === 'send_message' || messageId.startsWith('human-delivery:'),
       toMember,
       content: messageContent,
       timestamp,
@@ -73,10 +79,37 @@ export function isTeamMemberCollaborationMessage(message: Message): boolean {
   return !event.isLeaderToUser && !isTeamP2PMessageToUser(event);
 }
 
+/** Only explicit user-facing Team events are mirrored; collaboration stays Team-local. */
+export function toOwnerTeamMessage(message: Message): Message | null {
+  if (!message.teamId || message.role !== 'system') return null;
+  const event = parseTeamEventMessage(message);
+  if (!event || (!event.isLeaderToUser && !isTeamP2PMessageToUser(event))) return null;
+  return {
+    ...message,
+    id: `owner-team-message-${message.teamId}-${event.messageId || message.id}`,
+    teamId: undefined,
+    sourceTeamId: message.teamId,
+  };
+}
+
+/** Merge restored and live messages by logical Team event identity. */
+export function mergeUniqueMessages(messages: Message[]): Message[] {
+  const seen = new Set<string>();
+  return messages.filter((message) => {
+    const event = parseTeamEventMessage(message);
+    const key = event
+      ? ['team', message.sourceTeamId || message.teamId || '', event.type, event.messageId || `${event.timestamp || ''}:${event.content}`, event.fromMember, event.toMember || ''].join(':')
+      : `${message.id}:${message.content}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function isTeamActivityMessage(message: Message): boolean {
   return Boolean(parseTeamEventMessage(message));
 }
 
 export function isTeamP2PMessageToUser(event: ParsedTeamEvent): boolean {
-  return event.type === 'team.message.p2p' && event.toMember === 'user';
+  return event.type === 'team.message.p2p' && (event.toMember === 'user' || event.recipientIsHuman === true);
 }

@@ -22,6 +22,10 @@ export interface MediaItem {
   /** 展示用的名字（比如任务素材被改过名）；不影响 filename 承担的扩展名识别/下载文件名。
    *  没有的话渲染时回退到 filename。 */
   displayName?: string;
+  /** 这张附件卡片（composer 草稿）自己的 id，发送时随 session.assets.register 的
+   *  client_id 一并带上，让后端识别"这是同一次附加的重试/重放，不是故意再附一次"
+   *  （见 session_assets.py）。不参与渲染。 */
+  clientId?: string;
   base64Data?: string;
   base64_data?: string;
   url?: string;
@@ -68,22 +72,46 @@ export interface AutoReviewerMetadata {
   final_reviewer_status?: AutoReviewerStatus;
   decision_source?: string;
   risk_level?: string;
+  tool_category?: string;
+  action_summary?: string;
   evidence_summary?: string;
   manual_reason_summary?: string;
   user_review_hint?: string;
 }
 
 export interface ContextCompressionRuntime {
-  status: 'running' | 'completed' | 'unchanged' | 'failed';
+  status: 'running' | 'completed' | 'unchanged' | 'failed' | 'cancelled' | 'paused';
   summary: string;
   operationId: string;
   phase?: string;
   processor?: string;
+  reason?: string;
+  /**
+   * Epoch ms when this compression round started. Set from the ``started``
+   * event so the elapsed-time display is accurate while the round is running;
+   * terminal states drop it and the timer stops.
+   */
+  startedAt?: number;
 }
 
 export interface ContextCompressionSummary {
   count: number;
   summaries: string[];
+}
+
+export type MoaPhase = 'reference' | 'verification';
+
+export interface MoaStatusPayload extends Record<string, unknown> {
+  operation_id: string;
+  phase: MoaPhase;
+  status: 'started' | 'completed' | 'failed' | 'cancelled';
+  execution_id?: string;
+}
+
+export interface MoaOperation {
+  phase: MoaPhase;
+  status: MoaStatusPayload['status'];
+  executionId?: string;
 }
 
 export interface TeamMemberContextCompressionState {
@@ -110,6 +138,14 @@ export interface Message {
   timestamp: string;
   /** True until the server confirms this optimistic input's timestamp. */
   isTimestampPending?: boolean;
+  /** True until runtime.accepted confirms the server received this optimistic input. */
+  isAcceptedPending?: boolean;
+  /** Local input request identity; null while preparing, absent on restored history. */
+  inputRequestId?: string | null;
+  /** Terminal input outcome retained after transient request notices disappear. */
+  inputOutcome?: 'failed' | 'stopped';
+  /** Error from a foreground chat turn, available on live and restored messages. */
+  turnError?: string;
   /** A displayed supplement belongs to the existing execution, not a new user turn. */
   supplementalInput?: {
     executionId: string;
@@ -134,6 +170,8 @@ export interface Message {
   renderKey?: string;
   /** 仅用于大历史渐进发布；实时消息没有该标记。 */
   historyBatchSeq?: number;
+  /** Unanswered history echo; a matching live prompt takes precedence. */
+  unansweredQuestion?: { requestId: string; source?: string };
   /** Fork 后从直接父会话继承的历史消息；用于定位分支开始边界。 */
   forkedFromSessionId?: string;
   audioBase64?: string;
@@ -147,14 +185,16 @@ export interface Message {
   isStreaming?: boolean;
   /** 未收到工具/final 分段边界的集群输出；暂停只关闭光标，不移除此关联。 */
   teamStream?: { requestId?: string };
+  /** Observed Team segment boundary and the latest accepted transport frame. */
+  teamOutput?: {
+    state?: 'closed' | 'final';
+    frame?: { workerInstance: string; sequence: number };
+  };
   usageSummary?: UsageSummary;
   // Harness message flag for special styling
   isHarnessMessage?: boolean;
   // 用户消息附带的技能列表（输入栏选中并发送）
   skills?: string[];
-  // 主动推荐消息标记
-  isProactiveRecommendation?: boolean;
-  proactiveType?: 'skill_recommend' | 'task_reminder' | 'need_exploration';
   /** Web 单 Agent 回复产生时显式选中的专家；历史恢复不能依赖当前选择状态。 */
   agentTemplateName?: string;
   proactiveRecId?: string;  // 推荐唯一ID，用于反馈关联
@@ -168,6 +208,8 @@ export interface Message {
   reflectionSuggestions?: string[];
   /** Team-attributed history is restored into this Team's conversation runtime. */
   teamId?: string;
+  /** Origin of an expert's user-directed message also displayed in the Owner chat. */
+  sourceTeamId?: string;
   /**
    * 这条用户消息是否曾经用于设置/修改持续目标（"设为目标"徽章）。发送那一刻本地回显消息
    * 直接置 true；历史消息刷新后重新加载时，优先读后端 history 字段
@@ -188,6 +230,8 @@ export interface Message {
   commandName?: string;
   commandInput?: string;
   commandOutput?: string;
+  /** /compact 任务状态记录标记：只用于恢复任务进度，不作对话展示。 */
+  isCompactTaskStatus?: boolean;
   /**
    * Heartbeat 自动轮的身份标记。后端在自动触发时把 metadata.automation 随实时事件 payload
    * 下发，并随 user/assistant 历史落盘。前端按 run_id 为每轮建独立 user/assistant/error 消息

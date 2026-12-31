@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from jiuwenswarm.common.e2a.wire_codec import parse_agent_server_wire_unary
+from e2a.wire_codec import parse_agent_server_wire_unary
 from jiuwenswarm.common.schema.agent import AgentRequest
 from jiuwenswarm.common.schema.message import ReqMethod
 from jiuwenswarm.runtime import AgentRuntime
@@ -163,6 +163,7 @@ async def test_session_fork_server_preserves_runtime_commit_and_wire_order() -> 
         "source_session_id": "fork-source",
         "title": "Forked session",
         "moa_enabled": False,
+        "moa_model_enabled": True,
     }
     assert response.metadata is None
 
@@ -350,6 +351,7 @@ async def test_session_fork_crosses_real_runtime_boundary_end_to_end(
             "source_session_id": "fork-source",
             "title": "Forked session",
             "moa_enabled": False,
+            "moa_model_enabled": True,
         }
     finally:
         await runtime.close()
@@ -630,4 +632,4 @@ def test_session_fork_handler_keeps_transport_and_runtime_boundary() -> None:
         assert forbidden not in source
     assert "prepare_session_fork" in source
     assert "commit_session_provision" in source
-    assert "send_response" in source
+    assert "ctx.sink.send_response" in source

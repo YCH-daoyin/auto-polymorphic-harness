@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from gateway.common.mode_matrix import supports_single_agent_permission_profile
+from agent_gateway.common.mode_matrix import supports_single_agent_permission_profile
 from jiuwenswarm.common.permission_mode import (
     AUTO_PERMISSION_MODE,
     MANUAL_PERMISSION_MODE,  # noqa: F401
@@ -60,7 +60,11 @@ def resolve_declared_auto_workspace(
 
     metadata = metadata or {}
     workspace = canonical(params.get("workspace_dir"))
-    project = canonical(params.get("project_dir") or metadata.get("project_dir"))
+    project = canonical(
+        params.get("project_dir")
+        or metadata.get("active_project_dir")
+        or metadata.get("project_dir")
+    )
     if workspace is not None and project is not None and workspace != project:
         raise ValueError("auto_permission_workspace_conflict:new_session_required")
     return workspace or project

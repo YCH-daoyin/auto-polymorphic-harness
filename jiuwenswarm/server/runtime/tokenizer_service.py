@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import urlunsplit
 
 from jiuwenswarm.common.config import get_config, get_default_models
-from jiuwenswarm.common.utils import get_user_workspace_dir
+from jiuwenswarm.common.paths import get_user_workspace_dir
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,13 @@ _DEFAULT_TOKENIZER_REPOSITORIES: tuple[_DefaultTokenizerRepository, ...] = (
     ),
     _DefaultTokenizerRepository(
         "deepseek-v4-flash",
+        "deepseek-ai/DeepSeek-V4-Flash",
+    ),
+    # ``deepseek-flash`` is the API name, not a delimited variant of
+    # ``deepseek-v4-flash``. An exact entry is required because a family match
+    # is not a trusted token count.
+    _DefaultTokenizerRepository(
+        "deepseek-flash",
         "deepseek-ai/DeepSeek-V4-Flash",
     ),
     _DefaultTokenizerRepository(

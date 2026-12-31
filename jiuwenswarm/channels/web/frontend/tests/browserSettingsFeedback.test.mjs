@@ -32,24 +32,30 @@ await build({
       export { SettingsPageLayout } from './src/features/settings/SettingsPageLayout';
       export { SettingsServicesProvider, useSettingsServices } from './src/features/settings/services/SettingsServicesProvider';
       export { browserModule } from './src/features/settings/modules/browser/definition';
+      export { experimentalModule } from './src/features/settings/modules/experimental/definition';
     `,
     resolveDir: process.cwd(), loader: 'ts',
   },
   outfile: 'node_modules/.cache/browser-settings-feedback.mjs',
   bundle: true, platform: 'node', format: 'esm', packages: 'external',
-  define: { 'import.meta.env': '{"DEV":false}' },
-  loader: { '.css': 'empty', '.svg': 'dataurl', '.png': 'dataurl' },
+  define: { 'import.meta.env': '{"DEV":false}', 'import.meta.glob': 'testAssetGlob' },
+  banner: { js: 'const testAssetGlob = () => ({});' },
+  loader: { '.css': 'empty', '.svg': 'dataurl', '.png': 'dataurl', '.jpg': 'dataurl' },
   plugins: [{
     name: 'settings-icons',
     setup(builder) {
       builder.onResolve({ filter: /assets\/settings$/ }, () => ({ path: 'settings-icons', namespace: 'test-icons' }));
       builder.onLoad({ filter: /.*/, namespace: 'test-icons' }, () => ({
-        contents: 'export const settingsNavigationIcons = { browser: () => null };', loader: 'js',
+        contents: 'export const settingsNavigationIcons = { browser: () => null, experimental: () => null }; export const settingsActionIcons = {}; export const settingsCustomModelIcon = () => null;', loader: 'js',
+      }));
+      builder.onResolve({ filter: /assets\/providers$/ }, () => ({ path: 'providers', namespace: 'test-providers' }));
+      builder.onLoad({ filter: /.*/, namespace: 'test-providers' }, () => ({
+        contents: 'export const getModelLogoUrl = () => "provider.svg"; export const getProviderLogoUrl = () => "provider.svg"; export const getVendorLogoUrl = () => "vendor.svg";', loader: 'js',
       }));
     },
   }],
 });
-const { SettingsPageLayout, SettingsServicesProvider, useSettingsServices, browserModule } = await import(
+const { SettingsPageLayout, SettingsServicesProvider, useSettingsServices, browserModule, experimentalModule } = await import(
   '../node_modules/.cache/browser-settings-feedback.mjs'
 );
 const get = (id, variant) => document.querySelector(`[data-testid="${id}"]${variant ? `[data-variant="${variant}"]` : ''}`);
@@ -63,13 +69,27 @@ async function chooseMode(mode = 'hybrid') {
   await click('ui-select-option', mode === 'hybrid' ? '2' : '1');
 }
 
-async function mount(run, { language = 'zh', keyEnv = 'TYPESAFE_API_KEY', save } = {}) {
+async function mount(run, { language = 'zh', keyEnv = 'TYPESAFE_API_KEY', save, configSave, initialModule = 'browser' } = {}) {
   const i18n = createInstance();
   await i18n.init({ lng: language, fallbackLng: 'en', resources, interpolation: { escapeValue: false } });
   let services;
   let browser = { chrome_path: '', headless: true, decision_mode: 'llm', jev_key_configured: false };
+  let config = {
+    moa_execution_score_threshold: '0.4',
+    moa_proposal_score_threshold: '0.8',
+    moa_persist_reference_proposals: 'false',
+    moa_verifier_interval: '5',
+    progressive_tool_optimize: 'false',
+  };
   const writes = [];
   const request = async (method, params) => {
+    if (method === 'config.get') return { ...config };
+    if (method === 'config.save_all') {
+      writes.push(params.config);
+      if (configSave) await configSave(params.config);
+      config = { ...config, ...params.config };
+      return { saved: true };
+    }
     if (method === 'path.get') return { ...browser };
     if (method === 'path.set') {
       writes.push(params);
@@ -82,19 +102,28 @@ async function mount(run, { language = 'zh', keyEnv = 'TYPESAFE_API_KEY', save }
   function Capture() { services = useSettingsServices(); return null; }
   const definition = {
     id: 'feedback-test', compositionMode: 'base', accessPolicy: { evaluate: () => ({ level: 'editable' }) },
-    modules: [browserModule, {
+    modules: [browserModule, experimentalModule, {
       id: 'models', titleKey: 'settingsPanel.categories.models', icon: () => null,
       sections: [{ id: 'models', items: [{ id: 'models', component: 'custom', render: () => null }] }],
     }],
   };
   const root = createRoot(document.getElementById('root'));
+  const render = async (isActive = true) => act(async () => root.render(createElement(I18nextProvider, { i18n },
+    createElement(SettingsServicesProvider, { request, isConnected: true, connectionState: 'ready' },
+      createElement(Fragment, null, createElement(Capture), createElement(SettingsPageLayout, {
+        definition,
+        initialModuleId: initialModule,
+        sidebar: { isActive, collapsed: false, peek: false, surfaceProps: {}, onNavigate: () => {} },
+      })),
+    ),
+  )));
+  const remount = async () => {
+    await act(async () => root.render(null));
+    await render();
+  };
   try {
-    await act(async () => root.render(createElement(I18nextProvider, { i18n },
-      createElement(SettingsServicesProvider, { request, isConnected: true, connectionState: 'ready' },
-        createElement(Fragment, null, createElement(Capture), createElement(SettingsPageLayout, { definition })),
-      ),
-    )));
-    await run({ i18n, services, writes });
+    await render();
+    await run({ i18n, services, writes, render, remount });
   } finally {
     await act(async () => root.unmount());
     services.saveQueue.clear();
@@ -167,3 +196,56 @@ test('pending saves still block navigation and valid Jev settings can be saved',
     assert.equal(get('settings-select', 'browser-decision-mode').textContent, resources.zh.translation.settingsPanel.browser.decisionHybrid);
   }, { save: params => new Promise(done => { resolve = () => done(params); }) });
 });
+
+for (const [language, heading] of [['zh', '多模型协同'], ['en', 'Multi-model collaboration']]) {
+  test(`experimental settings hide the MoA section and preserve saved values in ${language}`, async () => {
+    await mount(async ({ services, writes, remount }) => {
+      assert.ok(get('settings-module', 'experimental'));
+      assert.ok(!Array.from(document.querySelectorAll('h2')).some(element => element.textContent === heading));
+      assert.ok(!get('settings-inline-input-field', 'moa-execution-score-threshold'));
+      assert.ok(!get('settings-inline-input-field', 'moa-proposal-score-threshold'));
+      assert.ok(!get('settings-switch', 'moa-persist-reference-proposals'));
+      assert.ok(!get('settings-collaboration-interval-input'));
+      const before = await services.request('config.get');
+      assert.deepEqual(writes, []);
+      await click('settings-switch', 'progressive-tool-optimize-enabled');
+      await remount();
+      assert.deepEqual(writes, [{ progressive_tool_optimize: 'true' }]);
+      assert.deepEqual(await services.request('config.get'), { ...before, progressive_tool_optimize: 'true' });
+    }, { initialModule: 'experimental', language });
+  });
+}
+
+test('temporarily hiding settings preserves errors from ordinary browser settings', async () => {
+  await mount(async ({ render }) => {
+    await chooseMode();
+    assert.equal(get('settings-save-status', 'error').textContent, 'Connection refused');
+    await render(false);
+    assert.equal(get('settings-main'), null);
+    await render(true);
+    assert.equal(get('settings-save-status', 'error').textContent, 'Connection refused');
+    assert.equal(get('settings-select', 'browser-decision-mode').textContent, resources.zh.translation.settingsPanel.browser.decisionLlm);
+  }, { save: async () => { throw new Error('Connection refused'); } });
+});
+
+for (const succeeds of [true, false]) {
+  test(`browser save ${succeeds ? 'success' : 'failure'} feedback survives temporary hiding while pending`, async () => {
+    let finishSave;
+    await mount(async ({ render }) => {
+      await chooseMode();
+      assert.ok(get('settings-save-status', 'saving'));
+      await render(false);
+      await act(async () => finishSave());
+      await render(true);
+      if (succeeds) {
+        assert.ok(get('settings-save-status', 'saved'));
+        assert.equal(get('settings-select', 'browser-decision-mode').textContent, resources.zh.translation.settingsPanel.browser.decisionHybrid);
+      } else {
+        assert.equal(get('settings-save-status', 'error').textContent, 'Connection refused');
+        assert.equal(get('settings-select', 'browser-decision-mode').textContent, resources.zh.translation.settingsPanel.browser.decisionLlm);
+      }
+    }, { save: params => new Promise((resolve, reject) => {
+      finishSave = () => succeeds ? resolve(params) : reject(new Error('Connection refused'));
+    }) });
+  });
+}

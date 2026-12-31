@@ -144,7 +144,7 @@ def test_apply_design_handoff_marks_reused_turn_as_followup(tmp_path: Path, monk
 
     首轮不标记；复用轮标记 ``mozi_design_followup``，其他改写保持不变。
     """
-    from jiuwenswarm.common import utils as common_utils
+    from jiuwenswarm.common import paths as common_utils
     from jiuwenswarm.common.schema.agent import AgentRequest
     from jiuwenswarm.server.agent_ws_server import AgentWebSocketServer
     from jiuwenswarm.server.runtime.session import session_metadata
@@ -208,11 +208,11 @@ def test_design_round_cleanup_does_not_clear_newer_round_guard():
 
     spawner = SimpleNamespace(conversation_round_active=True)
     context = SimpleNamespace(spawner=spawner)
-    old_bindings = _DesignRoundBindings(context, "web", "design_hidden")
+    old_bindings = _DesignRoundBindings(context)
     spawner._design_round_bindings_owner = old_bindings
 
     # 新轮绑定覆盖 owner 并置位守卫
-    new_bindings = _DesignRoundBindings(context, "web", "design_hidden")
+    new_bindings = _DesignRoundBindings(context)
     spawner._design_round_bindings_owner = new_bindings
     spawner.conversation_round_active = True
 
@@ -226,7 +226,7 @@ def test_design_round_cleanup_does_not_clear_newer_round_guard():
 
 def test_apply_design_handoff_first_turn_uses_created_session(tmp_path: Path, monkeypatch):
     """新父会话首轮 design 改道：create 返回 payload 只有嵌套 session_id 时也要成功。"""
-    from jiuwenswarm.common import utils as common_utils
+    from jiuwenswarm.common import paths as common_utils
     from jiuwenswarm.common.schema.agent import AgentRequest
     from jiuwenswarm.server.agent_ws_server import AgentWebSocketServer
     from jiuwenswarm.server.runtime.gateway_adapter import designer_adapter
@@ -258,3 +258,57 @@ def test_apply_design_handoff_first_turn_uses_created_session(tmp_path: Path, mo
     assert request.metadata["mozi_design_session_id"] == "design_new_001"
     assert "mozi_design_followup" not in request.metadata
     assert db.get_handoff(tmp_path, "web_brand_new")["design_session_id"] == "design_new_001"
+
+
+def test_apply_design_handoff_settles_parent_admission(tmp_path: Path, monkeypatch):
+    """改道到隐藏设计会话后，父会话的 admission 不能一直停在 accepted。"""
+    from jiuwenswarm.common import paths as common_utils
+    from jiuwenswarm.common.schema.agent import AgentRequest
+    from jiuwenswarm.server.agent_ws_server import AgentWebSocketServer
+    from jiuwenswarm.server.execution_state import SessionExecutionStateStore
+    from jiuwenswarm.server.runtime.session import lifecycle
+    from jiuwenswarm.server.runtime.session import session_metadata
+
+    monkeypatch.setattr(common_utils, "get_agent_workspace_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(lifecycle, "get_agent_sessions_dir", lambda: tmp_path / "sessions")
+    monkeypatch.setattr(session_metadata, "patch_session_metadata", lambda *args, **kwargs: None)
+
+    store = SessionExecutionStateStore()
+    accepted = store.apply(
+        session_id="web_parent", execution_id="admission:req-dh", request_id="req-dh",
+        owner_instance="front", state="accepted",
+    )
+    assert accepted.is_processing is True
+
+    async def fake_ensure(parent_session_id, text, *, workspace, **kwargs):
+        return {
+            "ok": True, "reused": False, "parent_session_id": parent_session_id,
+            "design_session_id": "design_hidden", "graph_id": "g1", "project_id": "default",
+        }
+
+    monkeypatch.setattr(db, "ensure_design_handoff", fake_ensure)
+    request = AgentRequest(
+        request_id="req-dh", channel_id="web", session_id="web_parent", metadata={},
+        params={"mode": "agent.work.normal"}, user_id="owner",
+    )
+    published = []
+
+    class _Host:
+        _worker_dispatcher = type("_D", (), {
+            "_publish_committed_state": lambda _self, projection, **kw: published.append((projection, kw)),
+        })()
+
+    assert asyncio.run(
+        AgentWebSocketServer._apply_design_handoff(_Host(), request, "画一张海报", "web_parent", "web")
+    ) is True
+    assert request.session_id == "design_hidden"
+    after = SessionExecutionStateStore().get("web_parent")
+    assert after is not None
+    assert after.execution_id == "admission:req-dh"
+    assert after.state == "claimed"
+    assert after.is_processing is False and after.has_unfinished is False
+    # The settled idle revision must be published so clients/replay see it.
+    assert len(published) == 1
+    assert published[0][0].revision == after.revision
+    assert published[0][0].is_processing is False
+    assert published[0][1]["request_id"] == "req-dh"

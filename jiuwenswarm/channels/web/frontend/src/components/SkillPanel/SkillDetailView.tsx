@@ -28,10 +28,18 @@ import {
   type FilePreviewTreeNode,
 } from '../ui';
 import { Switch } from '../Switch';
-import { resolveMarketplaceInstalledLocalName } from '../../utils/skillNetUrl';
+import { builtinCapabilityForMarketplaceSkill, resolveMarketplaceInstalledLocalName } from '../../utils/skillNetUrl';
 import { isEnterprise } from '../../edition';
-import { isAdminManagedSkill, shouldShowEnableSwitch, shouldShowSkillPublish } from './skillPanelUtils';
+import {
+  formatSkillVersionLabel,
+  isAdminManagedSkill,
+  isSkillDescriptionFileLink,
+  resolveSkillFileReference,
+  shouldShowEnableSwitch,
+  shouldShowSkillPublish,
+} from './skillPanelUtils';
 import { buildSkillVersionOptions } from './skillVersionOptions';
+import { SynthesizeNewVersionButton } from './SkillPanelWidgets';
 import type {
   EvolutionEntry,
   HubSkillDetail,
@@ -118,7 +126,10 @@ function PackMembersGrid({
                 ? [`${t('skills.memberUnavailable')}${reasonKey ? ` · ${t(reasonKey)}` : ''}`]
                 : undefined
             }
-            description={member.description || t('skills.noDescription')}
+            description={[
+              member.description || t('skills.noDescription'),
+              member.version ? `${member.version} · ${member.asset_id || ''}` : '',
+            ].filter(Boolean).join('\n')}
             onClick={interactable ? () => onOpenMember?.(member.name) : undefined}
           />
         );
@@ -134,6 +145,8 @@ interface SkillDetailCommonProps {
 
 export interface InstalledSkillDetailViewProps extends SkillDetailCommonProps {
   mode: 'installed';
+  /** 当前模板是否允许发布 Skill；企业版默认 false */
+  allowSkillPublish?: boolean;
   selectedSkill: SkillDetail;
   detailContent: string;
   detailTab: 'content' | 'files' | 'experience' | 'members';
@@ -151,7 +164,7 @@ export interface InstalledSkillDetailViewProps extends SkillDetailCommonProps {
   previewTreeNodes: FilePreviewTreeNode[];
   filePreview: SkillFilePreview | null;
   onSelectSkillFile: (filePath: string) => void;
-  onFetchSkillFiles: (skillName: string) => void;
+  onFetchSkillFiles: (skillName: string, preferredPath?: string) => void;
   evolutionMessage: string | null;
   evolutionMessageType: 'success' | 'error' | null;
   evolutionFormatError: string | null;
@@ -161,12 +174,15 @@ export interface InstalledSkillDetailViewProps extends SkillDetailCommonProps {
   onEvolutionDeleteEntry: (entryId: string) => void;
   rebuildLoading: boolean;
   onRebuild: (skillName: string, version: string | null) => void;
-  setSynthesizeTooltip: (tooltip: { left: number; top: number } | null) => void;
   onBack: () => void;
   onEditSkill: (skillName: string, skillType?: string) => void;
   onUninstall: (pluginName: string) => void;
+  /** 统一资产导出：导出 <id>[-<version>].zip 到本地（assets.export → 短效链接保存） */
+  onExportSkill: (skillName: string, skillType?: string) => void;
+  /** 资产导出进行中（禁用菜单项防重复点击） */
+  exportingSkill: boolean;
   onToggleSkillDisabled: (skillName: string) => void;
-  onGoToChat: (skillName: string, skillType?: string) => void;
+  onGoToChat: (skillName: string, skillType?: string, resetAttachmentDrafts?: boolean) => void;
   /** "包含技能"成员：点击进成员详情 */
   onOpenPackMember: (memberName: string) => void;
 }
@@ -176,14 +192,14 @@ export interface HubSkillDetailViewProps extends SkillDetailCommonProps {
   hubSkill: MarketplacePluginItem;
   hubDetail: HubSkillDetail | null;
   /** 本地技能列表：按 origin 判定广场条目是否已安装（SKILL.md name 可能 ≠ slug） */
-  localSkills: Array<{ name: string; origin?: string | null }>;
+  localSkills: Array<{ name: string; origin?: string | null; catalog_capabilities?: readonly string[] }>;
   installedSkillNames: ReadonlySet<string>;
   /** 广场详情页签（内容详情 / 包含技能，仅技能包显示"包含技能"） */
   hubDetailTab: 'content' | 'members';
   setHubDetailTab: (tab: 'content' | 'members') => void;
   actionTarget: string | null;
   onInstallHubSkill: (skill: MarketplacePluginItem) => void;
-  onGoToChat: (skillName: string, skillType?: string) => void;
+  onGoToChat: (skillName: string, skillType?: string, resetAttachmentDrafts?: boolean, capability?: string) => void;
   onBackToHubDetail: () => void;
 }
 
@@ -272,6 +288,7 @@ export function SkillDetailView(props: SkillDetailViewProps) {
       setHubDetailTab,
     } = props;
     const localName = resolveMarketplaceInstalledLocalName(hubSkill, localSkills, installedSkillNames);
+    const capability = builtinCapabilityForMarketplaceSkill(hubSkill, localName);
     const isInstalled = Boolean(localName);
     const installing = actionTarget === `install:${hubSkill.identifier || hubSkill.asset_id}`;
     // 当前广场条目是否为技能包（用于显示"包含技能"页签）
@@ -289,7 +306,12 @@ export function SkillDetailView(props: SkillDetailViewProps) {
       <div className="flex items-center gap-2 flex-shrink-0">
         {isInstalled && localName ? (
           <button
-            onClick={() => onGoToChat(localName, hubSkill.plugin_type === 'swarmskill' ? 'swarm_skill' : undefined)}
+            onClick={() => onGoToChat(
+              localName,
+              hubSkill.plugin_type === 'swarmskill' ? 'swarm_skill' : undefined,
+              false,
+              capability,
+            )}
             className="flex items-center justify-center rounded-[16px] text-sm text-control-emphasis bg-card border border-control-emphasis hover:bg-secondary/30 whitespace-nowrap"
             style={{ height: '32px', padding: '0 24px' }}
             data-testid={`${tid}-go-try-btn`}
@@ -333,6 +355,7 @@ export function SkillDetailView(props: SkillDetailViewProps) {
             testId={`${tid}-content`}
             content={hubDetail?.data?.detail_desc || null}
             emptyText={t('skills.noContent')}
+            plainLink={isSkillDescriptionFileLink}
           />
         ) : (
           /* 包含技能成员列表（未安装，无启停开关） */
@@ -373,9 +396,10 @@ export function SkillDetailView(props: SkillDetailViewProps) {
     onEvolutionDeleteEntry,
     rebuildLoading,
     onRebuild,
-    setSynthesizeTooltip,
     onEditSkill,
     onUninstall,
+    onExportSkill,
+    exportingSkill,
     onToggleSkillDisabled,
     onGoToChat,
     onOpenPackMember,
@@ -393,7 +417,30 @@ export function SkillDetailView(props: SkillDetailViewProps) {
   const enterpriseEdition = isEnterprise();
   const adminManaged = isAdminManagedSkill(selectedSkill, enterpriseEdition);
   const showEnableSwitch = shouldShowEnableSwitch(selectedSkill, enterpriseEdition);
-  const showPublish = shouldShowSkillPublish(selectedSkill, enterpriseEdition);
+  const showPublish = shouldShowSkillPublish(
+    selectedSkill,
+    enterpriseEdition,
+    props.allowSkillPublish,
+  );
+  const enterpriseVersionLabel = formatSkillVersionLabel(selectedSkill, {
+    allowVersionId: true,
+  });
+  const currentVersionLabel = formatSkillVersionLabel(selectedSkill);
+  const contentSourcePath = selectedSkill.file_path.split(/[\\/]/).pop() || 'SKILL.md';
+  const previewSourcePath =
+    filePreviewStatus === 'loading' && filePreview?.path ? filePreview.path : filePreviewPath;
+  const openReferencedSkillFile = (href: string, sourcePath: string | null) => {
+    if (!sourcePath) return true;
+    const filePath = resolveSkillFileReference(sourcePath, href);
+    if (!filePath) return true;
+    setDetailTab('files');
+    if (filesLoadState === 'success') {
+      onSelectSkillFile(filePath);
+    } else {
+      onFetchSkillFiles(selectedSkill.name, filePath);
+    }
+    return true;
+  };
   return renderShell(
     {
       avatar: { name: skillDisplayName, testId: 'skill-panel-my-detail-avatar' },
@@ -453,6 +500,25 @@ export function SkillDetailView(props: SkillDetailViewProps) {
             <>
               <div className="fixed inset-0 z-40" onClick={() => setDetailMenuOpen(false)} />
               <div className="dropdown-menu">
+                {/* 统一资产导出一期仅接入 skill 适配器：skillpack 详情隐藏导出入口，
+                    避免必定返回 ASSET_EXPORT_FORBIDDEN。 */}
+                {selectedSkill.skill_type !== 'skillpack' ? (
+                  <button
+                    onClick={
+                      exportingSkill
+                        ? undefined
+                        : () => {
+                            setDetailMenuOpen(false);
+                            onExportSkill(selectedSkill.name);
+                          }
+                    }
+                    disabled={exportingSkill}
+                    className="flex items-center w-full px-3 py-2 text-sm text-left text-text hover:bg-secondary disabled:opacity-40 disabled:cursor-not-allowed"
+                    data-testid="skill-panel-my-detail-menu-export"
+                  >
+                    {t('skills.actions.exportSkill')}
+                  </button>
+                ) : null}
                 <button
                   onClick={
                     selectedSkill.enabled !== false
@@ -496,7 +562,7 @@ export function SkillDetailView(props: SkillDetailViewProps) {
           <Switch
             checked={selectedSkill.enabled !== false}
             onChange={() => onToggleSkillDisabled(selectedSkill.name)}
-            disabled={actionTarget === `toggle:${selectedSkill.name}` || isPackBlocked}
+            disabled={Boolean(actionTarget?.startsWith('toggle:')) || isPackBlocked}
           />
           <span
             className="text-sm text-text whitespace-nowrap"
@@ -510,7 +576,9 @@ export function SkillDetailView(props: SkillDetailViewProps) {
       {/* 去试试 */}
       <button
         onClick={
-          selectedSkill.enabled !== false ? () => onGoToChat(selectedSkill.name, selectedSkill.skill_type) : undefined
+          selectedSkill.enabled !== false
+            ? () => onGoToChat(selectedSkill.name, selectedSkill.skill_type, true)
+            : undefined
         }
         disabled={selectedSkill.enabled === false}
         className={`${showEnableSwitch || !adminManaged ? 'ml-6' : 'ml-0'} flex items-center justify-center rounded-[16px] text-sm text-control-emphasis bg-card border border-control-emphasis hover:bg-secondary/30 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed`}
@@ -525,17 +593,30 @@ export function SkillDetailView(props: SkillDetailViewProps) {
           className="ml-2 flex items-center justify-center rounded-[16px] text-sm text-text-inverse bg-control-emphasis hover:opacity-80 whitespace-nowrap"
           style={{ width: '96px', height: '32px' }}
           data-testid="skill-panel-my-detail-publish-btn"
-          onClick={() => openAssetPublish({ kind: 'skill', local_id: selectedSkill.name })}
+          onClick={() => openAssetPublish({ kind: selectedSkill.skill_type === 'skillpack' ? 'skillpack' : 'skill', local_id: selectedSkill.name })}
         >
           {t('skills.actions.publish')}
         </button>
       ) : null}
     </div>,
-    selectedSkill.description || t('skills.noDescription'),
+    <div className="whitespace-pre-line">
+      {selectedSkill.description || t('skills.noDescription')}
+    </div>,
     <>
-      {/* 版本管理 */}
-      <DetailSection testId={`${tid}-versions-section`} title={t('skills.detail.versionManage')}>
-        {versionsLoadState === 'loading' ? (
+      {/* 企业版：只展示当前版本；社区版保留版本管理（可切换历史副本） */}
+      <DetailSection
+        testId={`${tid}-versions-section`}
+        title={t(enterpriseEdition ? 'skills.detail.version' : 'skills.detail.versionManage')}
+      >
+        {enterpriseEdition ? (
+          <div
+            data-testid="skill-panel-my-detail-versions-state"
+            className="text-sm text-text-muted"
+            data-variant={enterpriseVersionLabel ? 'current' : 'empty'}
+          >
+            {enterpriseVersionLabel || t('skills.detail.noVersions')}
+          </div>
+        ) : versionsLoadState === 'loading' ? (
           <div
             data-testid="skill-panel-my-detail-versions-state"
             className="text-sm text-text-muted"
@@ -557,7 +638,7 @@ export function SkillDetailView(props: SkillDetailViewProps) {
             className="text-sm text-text-muted"
             data-variant="empty"
           >
-            {selectedSkill.version ? `v${selectedSkill.version}` : t('skills.detail.noVersions')}
+            {currentVersionLabel || t('skills.detail.noVersions')}
           </div>
         ) : (
           <div className="flex items-center gap-2 flex-wrap">
@@ -629,21 +710,12 @@ export function SkillDetailView(props: SkillDetailViewProps) {
             ]}
           />
 
-          {/* 合成新版本按钮（仅技能经验页签时显示） */}
+          {/* 合成新版本按钮（仅技能经验页签时显示；tooltip 状态随组件卸载自动消失） */}
           {detailTab === 'experience' && selectedSkill.has_evolutions ? (
-            <button
-              onClick={() => onRebuild(selectedSkill.name, selectedSkill.version || null)}
-              disabled={rebuildLoading}
-              onMouseEnter={(e) => {
-                const rect = e.currentTarget.getBoundingClientRect();
-                setSynthesizeTooltip({ left: rect.left + rect.width / 2, top: rect.top });
-              }}
-              onMouseLeave={() => setSynthesizeTooltip(null)}
-              className="mb-1 flex items-center justify-center rounded-[16px] font-semibold text-chat-accent bg-card hover:bg-secondary/30 whitespace-nowrap disabled:opacity-50"
-              style={{ width: '118px', lineHeight: '22px', fontSize: '14px' }}
-            >
-              {rebuildLoading ? t('common.processing') : t('skills.actions.synthesizeNewVersion')}
-            </button>
+            <SynthesizeNewVersionButton
+              rebuildLoading={rebuildLoading}
+              onRebuild={() => onRebuild(selectedSkill.name, selectedSkill.version || null)}
+            />
           ) : null}
         </PageToolbar>
 
@@ -653,6 +725,7 @@ export function SkillDetailView(props: SkillDetailViewProps) {
             testId={`${tid}-content`}
             content={selectedSkill.content ? detailContent : null}
             emptyText={t('skills.noContent')}
+            onLinkClick={(href) => openReferencedSkillFile(href, contentSourcePath)}
           />
         )}
 
@@ -698,6 +771,7 @@ export function SkillDetailView(props: SkillDetailViewProps) {
                     : null
                 }
                 status={filePreviewStatus}
+                onLinkClick={(href) => openReferencedSkillFile(href, previewSourcePath)}
                 labels={{
                   selectPrompt: t('skills.detail.selectFileToPreview'),
                   notPreviewable: t('skills.detail.notPreviewable'),

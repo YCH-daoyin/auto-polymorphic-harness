@@ -1,5 +1,5 @@
 import { generateUuidV4 } from '../../utils/uuid';
-import type { DesignerLibraryAsset } from './designerAssetLibraryStore';
+import { uniqueAssetFilename, type DesignerLibraryAsset } from './designerAssetLibraryStore';
 import {
   designerConnectionSources,
   designerConnectionTargets,
@@ -8,6 +8,7 @@ import {
   DESIGNER_CONFIG_DELEGATE_HANDLER,
   DESIGNER_NODE_ROLE_AUDIO,
   DESIGNER_NODE_ROLE_IMAGE,
+  DESIGNER_NODE_ROLE_MUSIC,
   DESIGNER_NODE_ROLE_VIDEO,
   DESIGNER_NODE_TYPE_AUDIO,
   DESIGNER_NODE_TYPE_IMAGE,
@@ -52,6 +53,8 @@ export type DesignerAddTemplate = {
   id: string;
   type: DesignerNodeType;
   role: DesignerNodeRole;
+  /** Backend handler key; compose only beat-aligns upstream audio whose pipeline is `music`. */
+  pipeline?: string;
   label: string;
   group: DesignerAddGroup;
 };
@@ -75,10 +78,20 @@ export const DESIGNER_ADD_TEMPLATES: DesignerAddTemplate[] = [
     id: 'audio',
     type: DESIGNER_NODE_TYPE_AUDIO,
     role: DESIGNER_NODE_ROLE_AUDIO,
-    label: 'Audio',
+    pipeline: DESIGNER_NODE_ROLE_MUSIC,
+    label: 'BGM',
     group: 'audio',
   },
 ];
+
+/** Dropped or uploaded audio files stay plain audio references, not BGM. */
+const UPLOADED_AUDIO_TEMPLATE: DesignerAddTemplate = {
+  id: 'audio',
+  type: DESIGNER_NODE_TYPE_AUDIO,
+  role: DESIGNER_NODE_ROLE_AUDIO,
+  label: 'Audio',
+  group: 'audio',
+};
 
 /**
  * Templates a node's side port may add, derived from the shared wire matrix in
@@ -226,6 +239,10 @@ export function resolvedNodeCanvasSize(
   node: DesignerGraphNode,
   metadata?: Record<string, unknown> | null,
 ): { width: number; height: number } {
+  // Audio cards cannot be resized and the player needs the full default card; planner layouts may be smaller.
+  if (node.type === DESIGNER_NODE_TYPE_AUDIO) {
+    return { width: DESIGNER_CANVAS_NODE_WIDTH, height: DESIGNER_CANVAS_NODE_HEIGHT };
+  }
   const layout = node.layout;
   const storedWidth = typeof layout?.width === 'number' ? layout.width : undefined;
   const storedHeight = typeof layout?.height === 'number' ? layout.height : undefined;
@@ -646,6 +663,24 @@ export function withPredecessorInput(
   };
 }
 
+/** Refresh the compatibility input cache from actual data edges for edited targets. */
+export function syncPredecessorInputs(
+  nodes: DesignerGraphNode[],
+  edges: DesignerGraphEdge[],
+  targetIds: Iterable<string>,
+): DesignerGraphNode[] {
+  const targets = new Set(targetIds);
+  return nodes.map((node) => {
+    if (!targets.has(node.id)) return node;
+    const connected = edges
+      .filter((edge) => edge.target === node.id && (!edge.kind || edge.kind === 'data'))
+      .map((edge) => edge.source);
+    const declared = Array.isArray(node.config?.inputs) ? node.config.inputs.map(String) : [];
+    const inputs = [...new Set([...declared, ...connected])].filter((source) => connected.includes(source));
+    return { ...node, config: { ...(node.config ?? {}), inputs } };
+  });
+}
+
 export type UserCanvasEdit = {
   op: 'add' | 'remove' | 'connect' | 'disconnect' | 'replace';
   node_id: string;
@@ -756,9 +791,11 @@ export function buildManualDesignerNode(params: {
   position: { x: number; y: number };
   upload?: { filename: string; asset_id?: string; mime_type?: string };
   outputRef?: DesignerGraphNode['output_ref'];
+  /** Overrides the generic "{Type} N" label (used for an upload: keep the asset's own name). */
+  label?: string;
 }): DesignerGraphNode {
   const index = nextTypeIndex(params.existing, params.template.type);
-  const label = `${params.template.label} ${index}`;
+  const label = params.label ?? `${params.template.label} ${index}`;
   const interactionMode = params.upload
     ? 'upload'
     : params.template.type === DESIGNER_NODE_TYPE_TEXT || params.template.type === DESIGNER_NODE_TYPE_TABLE
@@ -770,6 +807,7 @@ export function buildManualDesignerNode(params: {
     label,
     config: {
       role: params.template.role,
+      ...(params.template.pipeline ? { pipeline: params.template.pipeline } : {}),
       delegate: DESIGNER_CONFIG_DELEGATE_HANDLER,
       interaction_mode: interactionMode,
       user_added: true,
@@ -794,7 +832,7 @@ export function templateForAssetKind(kind: DesignerLibraryAsset['kind']): Design
     return DESIGNER_ADD_TEMPLATES.find((item) => item.id === 'video') as DesignerAddTemplate;
   }
   if (kind === 'audio') {
-    return DESIGNER_ADD_TEMPLATES.find((item) => item.id === 'audio') as DesignerAddTemplate;
+    return UPLOADED_AUDIO_TEMPLATE;
   }
   return DESIGNER_ADD_TEMPLATES.find((item) => item.id === 'image') as DesignerAddTemplate;
 }
@@ -805,12 +843,18 @@ export function buildNodeFromLibraryAsset(params: {
   position: { x: number; y: number };
 }): DesignerGraphNode {
   const template = templateForAssetKind(params.asset.kind);
+  // The library already deduped this filename against other library assets, but a
+  // node of this same name may already sit on canvas via a different upload path
+  // (the dock's direct-upload button) -- re-check against canvas labels so the
+  // node, the @ mention list and the assets panel never disagree on its name.
+  const label = uniqueAssetFilename(params.asset.filename, params.existing.map((node) => node.label));
   return buildManualDesignerNode({
     template,
     existing: params.existing,
     position: params.position,
+    label,
     upload: {
-      filename: params.asset.filename,
+      filename: label,
       asset_id: params.asset.id,
       mime_type: params.asset.mime_type,
     },
@@ -818,7 +862,7 @@ export function buildNodeFromLibraryAsset(params: {
       kind: template.type,
       uri: params.asset.objectUrl,
       mime_type: params.asset.mime_type,
-      label: params.asset.filename,
+      label,
     },
   });
 }

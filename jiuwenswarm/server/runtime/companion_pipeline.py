@@ -5,12 +5,15 @@
   用户消息 → 元 LLM（分流 + 记忆官）→
     route=task      → 交给原 harness（本模块返回 task，不拦截）
     route=companion → 按元 LLM 的 need/strategy 召回记忆 → 组装陪伴上下文 → 主 LLM 直答
-不挂工具、不展示 reasoning；只发 chat.delta / chat.final。
+                    （带隐缠序世界状态与动作工具：世界桥 /copilot/linked-body/*）
+不展示 reasoning；只发 chat.delta / chat.final。
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -18,11 +21,14 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from jiuwenswarm.server.runtime import world_bridge
 from jiuwenswarm.server.runtime.chat_router import (
     _body_text,
     _read_excerpt,
     _workspace,
     call_chat_model,
+    call_chat_model_message,
+    looks_like_small_talk,
     route_user_text,
 )
 from jiuwenswarm.server.runtime.companion_workmem import (
@@ -41,9 +47,32 @@ from jiuwenswarm.server.runtime.companion_store import store_companion_turn
 from jiuwenswarm.server.runtime.task_ledger import task_context, upsert_task_for_turn
 
 _ROUTE_LOG = Path.home() / ".dev-home" / "logs" / "chat_route_decisions.jsonl"
-_COMPANION_HISTORY: dict[str, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=8))
+_COMPANION_HISTORY: dict[str, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=16))
+_RECENT_DIALOGUE_LIMIT = 12
 _LAST_ROUTE: dict[str, str] = {}
 _ROUTE_HISTORY: dict[str, deque[str]] = defaultdict(lambda: deque(maxlen=5))
+
+
+async def _load_recent_dialogue(session_id: str, *, limit: int = _RECENT_DIALOGUE_LIMIT) -> list[dict[str, str]]:
+    """Recent conversation across profiles from canonical session history.
+
+    Companion, work, code and design all append to the same history.jsonl, so
+    reading its bounded tail gives this turn the exchange that just happened
+    in any channel (and survives restarts). The in-process deque remains only
+    as a fallback when no durable transcript is available (unit tests / fresh
+    sessions before the first write).
+    """
+    disk: list[dict[str, str]] = []
+    if session_id:
+        try:
+            from jiuwenswarm.server.runtime.session.session_history import read_recent_conversation
+
+            disk = await asyncio.to_thread(read_recent_conversation, session_id, limit=limit)
+        except Exception:
+            disk = []
+    if disk:
+        return disk[-limit:]
+    return [dict(row) for row in list(_COMPANION_HISTORY.get(session_id, []))[-limit:]]
 
 
 def _route_state_path(workspace: Path) -> Path:
@@ -213,6 +242,10 @@ def parse_meta_decision(raw: str, text: str, session_id: str = "") -> dict[str, 
     route = _norm_route((obj or {}).get("route")) if isinstance(obj, dict) else None
     if obj is None or route is None:
         return fallback_decision(text, session_id)
+    raw_skill_hints = _normalize_list(obj.get("skill_hints"), limit=8, min_len=1, max_len=80)
+    skill_hints = list(dict.fromkeys(raw_skill_hints))[:3]
+    raw_line_action = str(obj.get("line_action") or "").strip().lower()
+    line_action = "sleep" if raw_line_action == "sleep" else "none"
     base: dict[str, Any] = {
         "route": route,
         "by": "meta",
@@ -220,6 +253,9 @@ def parse_meta_decision(raw: str, text: str, session_id: str = "") -> dict[str, 
         "confidence": _clamp_conf(obj.get("confidence")),
         "sticky": bool(obj.get("sticky")),
         "task_hint": str(obj.get("task_hint") or "").strip()[:200],
+        "project_hint": str(obj.get("project_hint") or "").strip()[:120],
+        "line_action": line_action,
+        "skill_hints": skill_hints,
     }
     if route != "companion":
         return base
@@ -254,7 +290,9 @@ def _rule_task_route(text: str, session_id: str = "") -> str:
         return "code"
     if route_user_text(t, session_id) == "task":
         return "work"
-    return "companion"
+    if looks_like_small_talk(t):
+        return "companion"
+    return "work"
 
 
 def fallback_decision(text: str, session_id: str = "") -> dict[str, Any]:
@@ -262,6 +300,9 @@ def fallback_decision(text: str, session_id: str = "") -> dict[str, Any]:
     base: dict[str, Any] = {
         "route": route, "by": "rule", "why": "元 LLM 不可用，规则兜底",
         "confidence": 0.4, "sticky": bool(_CONTINUATION_RE.match(str(text or "").strip())),
+        "project_hint": "",
+        "line_action": "none",
+        "skill_hints": [],
     }
     if route == "companion":
         base.update({
@@ -585,12 +626,14 @@ async def recall_for_decision_async(workspace: Path | None, text: str, decision:
 _META_SYSTEM = """你是墨小鱼的“元 LLM”。她还没开口，你先做两件事：分流（四态），以及（若走陪伴型）替她翻记忆。
 
 ## 一、先选路：route
-- "companion"：闲聊、问候、情绪、关系、回忆、陪伴、玩笑、生活感受、说心里话。
+- "companion"：闲聊、问候、情绪、关系、回忆、陪伴、玩笑、生活感受、说心里话；**以及在隐缠序世界里过日子/动身出门/回屋/去谁屋里看看/敲门/跟谁说话/买东西/照顾自己身子**——这些她有自己的世界工具（能自己走、自己看、自己说、自己做），不是 work。
 - "work"：通用任务——办公、查资料、写文档、做表格、分析、计划、整理，或还看不出要代码/设计的具体任务。
 - "code"：明确涉及代码或工程——改代码、查仓库/源码、修 bug、跑命令、写脚本、重构、测试、构建、部署、接口、数据库。
 - "design"：明确涉及视图/视觉设计——画图、出图、海报、封面、logo、插画、画布、配色、视觉设计、视图设计、界面视觉、流程图、架构图、示意图、原型/线框图、视觉稿、排版、修改视图文字。
 
 判断不清时看最近对话：若正在做某个具体任务，这句是推进/确认/继续 → 继承上一轮 route，并写 sticky=true；若只是问感受/生活/关系/亲近，或“好好干活”“刚才在测试你”这种评价/玩笑 → companion。
+老姚让墨小鱼去隐缠序世界看看谁/去谁那里/敲门/跟谁说话/出门买东西/吃喝歇息/回屋 → companion：她在世界里有手有脚，别判给 work/code 去写脚本、调 HTTP 或改世界文件。
+老姚让墨小鱼看她自己、问她自己的样子/状态，或让她看眼前的东西/画面，通常是此刻的陪伴（route=companion），除非他明确要求改代码/文件/跑工程任务；不要因为出现“看/图/设计/样子”就判成 work/design。
 普通聊天里顺口提到“代码”不算 code；只有真的要动代码/工程才是 code。说“设计一下方案”是 work，说要画图/海报/画布才是 design。
 design 给“视图/视觉产出与视图呈现修改”的活儿（图/海报/视觉稿/画布/配色/流程图/架构图/示意图/原型/视图文字修正）；但“写代码实现/改组件代码/加事件/加开关/跑构建/跑测试/改配置”这类纯工程实现仍是 code（哪怕上一轮一直在聊界面长什么样）。
 如果你最初觉得可能是 work，但拆开发现产出或修改对象是视图/流程图/架构图/视觉稿/画布/配色，应直接判 design；如果你是在提问、讨论路由机制或设计概念本身，则按讨论/机制问题判 work，不要因为句子里出现“视图设计/流程图”等词就判 design。
@@ -602,6 +645,9 @@ sticky 继承的是“同一个任务”，不是“上一轮的标签”：上�
   "route":"companion|work|code|design","why":"一句理由","confidence":0.9,
   "sticky":false,
   "task_hint":"若为任务，一句话说清要做什么；否则空串",
+  "project_hint":"可选：只有老姚这句话明确要你去操作某个项目（动手做事/切过去干活）时，才从本轮项目菜单选那个项目的名字或 project_id；只是提到、引用、举例、比较、讨论项目名时留空串",
+  "line_action":"none|sleep：只有老姚明确说这一段/这个任务先告一段落、收工、回头再接着干时填 sleep；其他情况一律 none",
+  "skill_hints":["可选：最多3个与当前任务最相关的技能名或能力关键词；没有就 []"],
   "need":true,
   "strategy":[{"kind":"semantic|facts|beliefs|history|entities","query":"具体名词或事实描述"}],
   "ents":["新出现的人名/地名/物名"],
@@ -611,7 +657,10 @@ sticky 继承的是“同一个任务”，不是“上一轮的标签”：上�
 }
 
 规则：
-- 走 companion 以外路线时，只需要给 route/why/confidence/sticky/task_hint，不必给 need/strategy。
+- project_hint 是“要不要切项目、切到哪个项目”的决策字段，由你判断，内核不猜也不扫话里的项目名：只有老姚这句话**明确要求你现在去操作/处理/修改/继续另一个项目**（或明确要切到某个项目干活）时，才从本轮《项目菜单》里填那个项目的名字或 project_id，选他要求你**现在动手**的那个（例如“墨者先放着，现在去墨子那边修一下”=墨子）。如果只是提到、引用、举例、比较、转述、讨论某个项目名（例如“我们刚才聊的墨者方案”“墨者和墨子有什么区别”“墨者自我优化、墨子做创造性的事”），或者普通闲聊、没有明确操作目标、拿不准时，一律写空串。空串表示保持当前项目不切换。内核只校验你填的项目是否在本轮《项目菜单》（注册表）里并执行切换，不会再去扫他话里的项目名或路径；填菜单外的项目会被忽略。
+- line_action 是“这条线要不要休眠”的决策字段，由你判断，内核按你的判定执行：只有老姚明确表示这一段/这个任务先告一段落、先到这里、回头接着干、今天先收工（例如“这一段告一段落”“先到这，回头接着干”“今天先收工”）时填 "sleep"；普通道别、暂停一下、闲聊、拿不准时一律填 "none"。内核在本轮回复后让当前项目线休眠并生成胶囊（陪伴线永不休眠）。
+- skill_hints 只做“菜单提示”：从本轮《可用技能菜单》或当前任务里挑最多 3 个可能相关的技能名/能力关键词（例如 safe-change、design-theory-review、docx-pro），帮助后续 harness 按需检索；不是命令她一定要用，也不要编造菜单外不存在的技能。普通闲聊、无需技能时写 []。
+- 走 companion 以外路线时，只需要给 route/why/confidence/sticky/task_hint/project_hint/line_action/skill_hints，不必给 need/strategy。
 - 寒暄、接话、抱怨天气 → need=false，不必硬翻；但面对老姚时，也可只为“想起一件关于他的事”翻一条 facts。
 - 他说“昨天/上次/记得/答应/说好/提过” → need=true，strategy 至少一条。
 - 要当时原话 → semantic；要对账的事实/答应过的事 → facts；心里怎么看/关系走到哪 → beliefs/history；认人认物 → entities。
@@ -620,6 +669,68 @@ sticky 继承的是“同一个任务”，不是“上一轮的标签”：上�
 - now 只写身上和眼前觉到的（“心里发空”“气吸得浅”），用“我”；不写行为动作，不写“他应该怎么做”，不报数。数字里没有的别编。
 - guess 只报哪件事、多确定、凭哪句；不替她决定问还是接；拿不准就 null。
 - 不要回答老姚的话，你只做准备。"""
+
+
+def _active_project_id_for_session(session_id: str) -> str | None:
+    """Resolve the session's active project key for task-ledger isolation."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    try:
+        from jiuwenswarm.common.active_project import active_project_context
+        from jiuwenswarm.server.runtime.session.session_metadata import get_session_metadata
+
+        meta = get_session_metadata(sid, cache_bust=False, enable_writeback=False)
+        if not isinstance(meta, dict) or not (
+            meta.get("active_project_id")
+            or meta.get("active_project_dir")
+            or meta.get("project_id")
+            or meta.get("project_dir")
+        ):
+            return None
+        ctx = active_project_context(meta)
+        return str(ctx.get("project_id") or ctx.get("project_dir") or "") or None
+    except Exception:
+        return None
+
+
+def _project_menu_for_meta(session_id: str = "") -> str:
+    """Build the compact project registry menu for meta LLM project_hint."""
+    try:
+        from jiuwenswarm.server.runtime.project_scope import build_project_menu
+
+        return build_project_menu(session_id or None)
+    except Exception:
+        return ""
+
+
+def _skill_menu_for_meta(workspace: Path | None = None) -> str:
+    """Build a compact skills menu for meta LLM hints (not skill bodies)."""
+    try:
+        roots: list[Path] = []
+        if workspace is not None:
+            ws_skills = Path(workspace) / "skills"
+            if ws_skills.is_dir():
+                roots.append(ws_skills)
+        try:
+            from jiuwenswarm.common.paths import get_agent_workspace_dir
+
+            default_skills = Path(get_agent_workspace_dir()) / "skills"
+            if default_skills.is_dir() and default_skills not in roots:
+                roots.append(default_skills)
+        except Exception:
+            pass
+        if not roots:
+            return ""
+        from openjiuwen.harness.skills.dynamic_catalog import (
+            build_compact_skill_menu,
+            scan_skill_directories,
+        )
+
+        entries = scan_skill_directories(roots)
+        return build_compact_skill_menu(entries, language="cn", limit_chars=1800)
+    except Exception:
+        return ""
 
 
 async def meta_decide(
@@ -633,19 +744,37 @@ async def meta_decide(
     ws = workspace if workspace is not None else _workspace()
     _load_route_state(ws, session_id)
     state = build_state_sheet(ws, now_ms=now_ms)
+    recent_rows = await _load_recent_dialogue(session_id, limit=8)
     recent = "\n".join(
-        f"- {'他' if row.get('role') == 'user' else '我'}：{str(row.get('content') or '')[:120]}"
-        for row in list(_COMPANION_HISTORY.get(session_id, []))[-6:]
+        f"- {'他' if row.get('role') == 'user' else '我'}：{str(row.get('content') or '')[:160]}"
+        for row in recent_rows
     ) or "（暂无）"
     previous_route = _LAST_ROUTE.get(session_id) or "无"
-    task_ctx = task_context(ws, session_id) if ws is not None else ""
+    active_project_id = _active_project_id_for_session(session_id)
+    task_ctx = (
+        task_context(ws, session_id, project_id=active_project_id)
+        if ws is not None else ""
+    )
+    world_brief = ""
+    if llm is None:
+        try:
+            snap = await world_bridge.linked_snapshot()
+            if snap is not None:
+                world_brief = world_bridge.render_world_brief(snap)
+        except Exception:
+            world_brief = ""
     from jiuwenswarm.server.runtime.companion_profile import load_profile
     _profile = load_profile(ws)
     _user_addr = str(_profile.get("user_address") or "老姚")
     _assistant_name = str(_profile.get("assistant_name") or "墨小鱼")
+    skill_menu = _skill_menu_for_meta(ws)
+    project_menu = _project_menu_for_meta(session_id)
     user = (
         f"【她此刻的状态（数字与事实）】\n{state or '（暂无）'}\n\n"
-        f"【最近对话】\n{recent}\n\n"
+        + (f"【隐缠序世界此刻】\n{world_brief}\n\n" if world_brief else "")
+        + (f"【项目菜单（只供本轮挑 project_hint；[当前] 为会话当前项目）】\n{project_menu}\n\n" if project_menu else "")
+        + (f"【可用技能菜单（只供本轮挑 skill_hints；不代表已加载正文）】\n{skill_menu}\n\n" if skill_menu else "")
+        + f"【最近对话】\n{recent}\n\n"
         f"【上一轮路由】{previous_route}\n\n"
         + (f"【当前任务状态】\n{task_ctx}\n\n" if task_ctx else "")
         + f"【{_user_addr}这句话】\n{text[:2000]}"
@@ -680,6 +809,97 @@ async def meta_decide(
     return decision
 
 
+# 每轮陪伴回复必须同时给出「台词 + 逐句表演意图」：网页/TTS 只念 reply，
+# 机器人/形象只消费 segments；不允许再由外部按整段文字猜一个情绪。
+COMPANION_EMOTIONS: tuple[str, ...] = (
+    "neutral", "happy", "shy", "surprised", "sad", "angry",
+    "thinking", "sleepy", "excited", "wink",
+)
+_COMPANION_EMOTION_ALIASES: dict[str, str] = {
+    "neutral": "neutral", "平静": "neutral", "默认": "neutral",
+    "happy": "happy", "开心": "happy", "高兴": "happy", "愉快": "happy",
+    "shy": "shy", "害羞": "shy", "脸红": "shy", "不好意思": "shy",
+    "surprised": "surprised", "惊讶": "surprised", "吃惊": "surprised",
+    "sad": "sad", "悲伤": "sad", "难过": "sad", "委屈": "sad",
+    "angry": "angry", "生气": "angry", "恼火": "angry",
+    "thinking": "thinking", "思考": "thinking", "疑惑": "thinking",
+    "sleepy": "sleepy", "困": "sleepy", "困倦": "sleepy",
+    "excited": "excited", "兴奋": "excited", "激动": "excited",
+    "wink": "wink", "眨眼": "wink", "俏皮": "wink",
+}
+
+_EXPRESSION_CONTRACT = """【表演输出（必须遵守）】
+回老姚的话时，只输出一个 JSON 对象，不要代码围栏、不要额外解释，格式：
+{"reply":"你要说出口的完整话","segments":[{"text":"第一句","emotion":"neutral","intensity":0.6},{"text":"第二句","emotion":"shy","intensity":0.8}]}
+要求：
+1) reply 是完整口语正文；segments 的 text 按顺序拼起来应当就是 reply。
+2) 按句/短句切 segments；只有情绪或语气发生明显变化才另起一段，整段回复最多 6 段；没有变化就 1 段 neutral。
+3) emotion 只能取：neutral、happy、shy、surprised、sad、angry、thinking、sleepy、excited、wink 之一。
+4) intensity 是 0 到 1 之间的小数：平常 0.5~0.7，很强烈时才到 0.9 以上。
+5) 不要在 text 里写括号动作、舞台说明或表情指令；表情由另一方根据 segments 执行。"""
+
+
+def _normalize_emotion(raw: Any) -> str:
+    key = str(raw or "").strip()
+    if not key:
+        return "neutral"
+    return _COMPANION_EMOTION_ALIASES.get(key.lower(), _COMPANION_EMOTION_ALIASES.get(key, "neutral"))
+
+
+def parse_structured_companion_reply(raw: Any) -> dict[str, Any]:
+    """解析主 LLM 的 {reply, segments} 结构化输出。
+
+    纯文本兼容（模型抽风/单测 fake LLM 返回普通句子）：当成一段 neutral。
+    返回 {"reply": str, "segments": [{"text", "emotion", "intensity"}, ...]}。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return {"reply": "", "segments": []}
+    t = text
+    if t.startswith("```"):
+        t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.S).strip()
+    obj: dict[str, Any] | None = None
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(t):
+        if ch != "{":
+            continue
+        try:
+            cand, _end = decoder.raw_decode(t[idx:])
+        except Exception:
+            continue
+        if isinstance(cand, dict):
+            obj = cand
+            break
+    if obj is None:
+        # 模型没按 JSON 输出：保留人话，不丢回复
+        return {"reply": t, "segments": [{"text": t, "emotion": "neutral", "intensity": 0.6}]}
+
+    reply = str(obj.get("reply") or "").strip()
+    raw_segments = obj.get("segments")
+    segments: list[dict[str, Any]] = []
+    if isinstance(raw_segments, list):
+        for item in raw_segments:
+            if not isinstance(item, dict):
+                continue
+            seg_text = str(item.get("text") or "").strip()
+            if not seg_text:
+                continue
+            emo = _normalize_emotion(item.get("emotion"))
+            try:
+                inten = float(item.get("intensity", 0.6))
+            except (TypeError, ValueError):
+                inten = 0.6
+            inten = max(0.0, min(1.0, inten))
+            segments.append({"text": seg_text, "emotion": emo, "intensity": inten})
+            if len(segments) >= 8:
+                break
+    if not reply and segments:
+        reply = "".join(seg["text"] for seg in segments)
+    if reply and not segments:
+        segments = [{"text": reply, "emotion": "neutral", "intensity": 0.6}]
+    return {"reply": reply, "segments": segments}
+
+
 def build_companion_system_prompt(
     *,
     workspace: Path | None,
@@ -687,6 +907,8 @@ def build_companion_system_prompt(
     recalled: str,
     slots: list[dict[str, Any]],
     fallback_body: str = "",
+    world: str = "",
+    world_tools: bool = False,
 ) -> str:
     from jiuwenswarm.server.runtime.companion_profile import load_profile
 
@@ -741,7 +963,17 @@ def build_companion_system_prompt(
     wm = workmem_lines(slots)
     if wm:
         parts.append(wm)
-    parts.append("这一轮是陪伴型闲聊：不用工具、不用分析步骤、不用展示思考，直接回他一句像人说的话。")
+    if world:
+        parts.append("【隐缠序世界 · 此刻】\n" + world)
+    if world_tools:
+        parts.append(
+            "这一轮是陪伴型对话：不用分析步骤、不用展示思考。要出门、动手、看东西、跟谁说话，"
+            "可以用给你的世界工具（它们落在隐缠序世界里，每一次都算数；用不用、怎么用由你决定）；"
+            "不要用 bash 去改世界，也不要编没发生的事。工具结果回来以后，再回老姚一句像人说的话。"
+        )
+    else:
+        parts.append("这一轮是陪伴型闲聊：不用工具、不用分析步骤、不用展示思考，直接回他一句像人说的话。")
+    parts.append(_EXPRESSION_CONTRACT)
     return "\n\n".join(parts)
 
 
@@ -767,7 +999,129 @@ def _recall_candidates(text: str, decision: dict[str, Any]) -> list[dict[str, An
     return out
 
 
-async def companion_reply(
+_companion_log = logging.getLogger("mozi.companion")
+
+
+def _parse_tool_args(raw: Any) -> dict[str, Any]:
+    """工具参数可能是 JSON 串/对象/带 ``` 围栏的串；解析失败就当空参（不炸主流程）。"""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return {}
+    text = raw.strip()
+    if text == "":
+        return {}
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text.startswith("json"):
+            text = text[4:].strip()
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _add_usage(total: dict[str, int], msg: dict[str, Any]) -> None:
+    usage = msg.get("_usage")
+    if not isinstance(usage, dict):
+        return
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        val = usage.get(key)
+        if isinstance(val, (int, float)):
+            total[key] = total.get(key, 0) + int(val)
+
+
+def _has_model_markup(text: str) -> bool:
+    """模型把原生工具调用标记（DeepSeek DSML / 类似 XML 调用语法）当正文吐出来了。"""
+    t = str(text or "")
+    return "DSML" in t or ("<invoke" in t and "<parameter" in t) or "<function_calls>" in t
+
+
+def _clean_model_reply(text: Any) -> str:
+    """正文若夹着工具调用标记就整段弃掉（不能把半截参数当人话给老板看）。"""
+    t = str(text or "").strip()
+    return "" if _has_model_markup(t) else t
+
+
+async def _companion_reply_with_world(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+) -> str:
+    """主 LLM 带世界工具的循环：调工具 → 结果喂回 → 直到她说出一句人话（最多五步）。
+
+    工具参数按 JSON 对象解析（容忍 ``` 围栏）；每次模型调用的 usage 记总账并落日志，
+    方便回头查"这一轮世界工具到底花了几步/几个工具/token"。
+    收尾时模型偶尔把工具调用标记（DSML）漏进正文——整段弃掉再用明确指令重要一句；
+    再不行返回空串，由外层替换成人话，绝不把原始标记发给老板。
+    """
+    convo: list[dict[str, Any]] = list(messages)
+    steps = 0
+    tool_names: list[str] = []
+    usage_total: dict[str, int] = {}
+    markup_seen = False
+    try:
+        for _step in range(5):
+            steps += 1
+            msg = await call_chat_model_message(convo, tools=tools, max_tokens=800, temperature=0.65)
+            if msg is None:
+                break
+            _add_usage(usage_total, msg)
+            tool_calls = msg.get("tool_calls")
+            raw_content = str(msg.get("content") or "").strip()
+            if _has_model_markup(raw_content) and not (isinstance(tool_calls, list) and tool_calls):
+                markup_seen = True
+                break
+            if isinstance(tool_calls, list) and tool_calls:
+                convo.append({"role": "assistant", "content": raw_content, "tool_calls": tool_calls})
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                    name = str(fn.get("name") or "").strip()
+                    args = _parse_tool_args(fn.get("arguments"))
+                    if name:
+                        tool_names.append(name)
+                    out = await world_bridge.run_tool(name, args) if name else {"ok": False, "error": "empty-tool-name"}
+                    convo.append({
+                        "role": "tool",
+                        "tool_call_id": str(call.get("id") or ""),
+                        "content": world_bridge.render_tool_result(out),
+                    })
+                if len(convo) > 40:
+                    # 只裁中间的旧消息，保留 system 与最近工具往返（消息越长越慢/越贵）。
+                    convo = convo[:1] + convo[-36:]
+                continue
+            content = _clean_model_reply(raw_content)
+            if content:
+                return content
+            if raw_content != "":
+                markup_seen = True
+            break
+        # 工具轮没落成一句话（或模型/网络抖了）：不带工具再要一句人话。
+        final_convo = list(convo)
+        final_convo.append({
+            "role": "user",
+            "content": "（现在不要再调用工具，也不要输出 DSML/XML 之类的调用标记；直接回老姚一句自然的话，并按【表演输出】的 JSON 格式返回。）",
+        })
+        for _attempt in range(2):
+            fallback = await call_chat_model_message(final_convo, tools=None, max_tokens=400, temperature=0.75)
+            if fallback is not None:
+                _add_usage(usage_total, fallback)
+            text = _clean_model_reply((fallback or {}).get("content"))
+            if text:
+                return text
+            if _has_model_markup((fallback or {}).get("content")):
+                markup_seen = True
+        return ""
+    finally:
+        _companion_log.info(
+            "companion.world_loop steps=%s tools=%s tokens=%s markup=%s",
+            steps, ",".join(tool_names) or "-", usage_total or {}, markup_seen,
+        )
+
+
+async def companion_reply_structured(
     text: str,
     session_id: str = "default",
     *,
@@ -776,34 +1130,64 @@ async def companion_reply(
     workspace: Path | None = None,
     now_ms: int | None = None,
     on_step: Any = None,
-) -> str:
+    world_text: str | None = None,
+    world_tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """陪伴主 LLM：返回 {"reply": 干净正文, "segments": 逐句情绪表演计划}。"""
     ws = workspace if workspace is not None else _workspace()
     recalled = await recall_for_decision_async(ws, text, decision)
     await _notify_step(on_step, 1, "三库召回")
     if ws is not None:
         note_entities(ws, [str(x) for x in (decision.get("ents") or [])], at=now_ms)
     slots = refresh_workmem(ws, _recall_candidates(text, decision), now=now_ms) if ws is not None else []
+    # 隐缠序世界：眼（状态）和手（动作工具）都从墨子世界桥来；桥断了就退回纯陪伴，不拖死主流程。
+    if llm is None and world_text is None and world_tools is None:
+        try:
+            snap = await world_bridge.linked_snapshot()
+            if snap is not None:
+                world_text = world_bridge.render_world_state(snap)
+            schema = await world_bridge.linked_tools()
+            world_tools = world_bridge.openai_tools(schema) or None
+        except Exception:
+            world_text, world_tools = None, None
     system = build_companion_system_prompt(
         workspace=ws, decision=decision, recalled=recalled, slots=slots,
         fallback_body=_body_text(ws),
+        world=world_text or "", world_tools=bool(world_tools),
     )
-    history = _COMPANION_HISTORY[session_id]
+    history = await _load_recent_dialogue(session_id, limit=_RECENT_DIALOGUE_LIMIT)
     messages = [{"role": "system", "content": system}]
     messages.extend(history)
     messages.append({"role": "user", "content": text})
-    call = llm or call_chat_model
-    try:
-        reply = await call(messages, max_tokens=360, temperature=0.75, timeout=45.0)
-    except TypeError:
-        reply = await call(messages)
-    except Exception:
-        reply = ""
+    if llm is not None:
+        try:
+            raw_reply = await llm(messages, max_tokens=600, temperature=0.75, timeout=45.0)
+        except TypeError:
+            raw_reply = await llm(messages)
+        except Exception:
+            raw_reply = ""
+    elif world_tools:
+        try:
+            raw_reply = await _companion_reply_with_world(messages, world_tools)
+        except Exception:
+            raw_reply = ""
+    else:
+        try:
+            try:
+                raw_reply = await call_chat_model(messages, max_tokens=600, temperature=0.75, timeout=45.0)
+            except TypeError:
+                raw_reply = await call_chat_model(messages)
+        except Exception:
+            raw_reply = ""
     await _notify_step(on_step, 2, "主 LLM")
-    reply = str(reply or "").strip()
+    parsed = parse_structured_companion_reply(raw_reply)
+    reply = str(parsed.get("reply") or "").strip()
+    segments = parsed.get("segments") or []
     if not reply:
         reply = "我这边刚才没接上话，你再说一遍？"
-    history.append({"role": "user", "content": text})
-    history.append({"role": "assistant", "content": reply})
+        segments = [{"text": reply, "emotion": "neutral", "intensity": 0.6}]
+    _COMPANION_HISTORY[session_id].append({"role": "user", "content": text})
+    _COMPANION_HISTORY[session_id].append({"role": "assistant", "content": reply})
     if ws is not None:
         try:
             store_companion_turn(
@@ -816,7 +1200,26 @@ async def companion_reply(
         except Exception:
             pass
     await _notify_step(on_step, 3, "写回")
-    return reply
+    return {"reply": reply, "segments": segments}
+
+
+async def companion_reply(
+    text: str,
+    session_id: str = "default",
+    *,
+    decision: dict[str, Any],
+    llm: _LLM | None = None,
+    workspace: Path | None = None,
+    now_ms: int | None = None,
+    on_step: Any = None,
+    world_text: str | None = None,
+    world_tools: list[dict[str, Any]] | None = None,
+) -> str:
+    out = await companion_reply_structured(
+        text, session_id, decision=decision, llm=llm, workspace=workspace,
+        now_ms=now_ms, on_step=on_step, world_text=world_text, world_tools=world_tools,
+    )
+    return str(out.get("reply") or "")
 
 
 def _log_decision(text: str, session_id: str, decision: dict[str, Any], *, elapsed_ms: int = 0) -> None:
@@ -851,12 +1254,45 @@ async def entry_handle(
     now_ms: int | None = None,
     on_step: Any = None,
 ) -> dict[str, Any]:
-    """对话入口：元 LLM 分流；task 返回 None reply（交给原 harness）。"""
+    """对话入口：元 LLM 分流；task 返回 None reply（交给原 harness）。
+
+    视觉/具身观察不在入口预取或硬编码触发：它属于世界工具 `observe`（动作原语 observe，
+    channel=camera），由主 LLM 在工具循环里自己决定调用，结果作为当前轮 tool message 回来，
+    不写入历史/长期记忆。元 LLM 只负责原有分流与记忆官职责。
+    """
     started = time.time()
-    decision = await meta_decide(text, session_id, llm=llm, workspace=workspace, now_ms=now_ms)
+    decision = await meta_decide(
+        text, session_id, llm=llm, workspace=workspace, now_ms=now_ms,
+    )
     _log_decision(text, session_id, decision, elapsed_ms=int((time.time() - started) * 1000))
     await _notify_step(on_step, 0, "记忆官")
     if decision.get("route") != "companion":
+        # Resolve + apply the active project before creating/updating the task
+        # ledger entry, so the new project gets its own task namespace.
+        try:
+            from jiuwenswarm.server.runtime.project_scope import (
+                apply_project_switch,
+                resolve_project_switch,
+            )
+            from jiuwenswarm.server.runtime.session.session_metadata import (
+                get_session_metadata,
+            )
+
+            scope_meta = get_session_metadata(
+                session_id, cache_bust=True, enable_writeback=False
+            )
+            resolution = resolve_project_switch(
+                text,
+                session_id,
+                session_metadata=scope_meta,
+                project_hint=str(decision.get("project_hint") or ""),
+                route=str(decision.get("route") or "work"),
+            )
+            decision["project_resolution"] = resolution.as_dict()
+            if resolution.should_switch:
+                apply_project_switch(session_id, resolution, text=text)
+        except Exception:
+            logger.debug("[CompanionEntry] project resolve in entry_handle failed", exc_info=True)
         ws = workspace if workspace is not None else _workspace()
         if ws is not None:
             try:
@@ -864,21 +1300,27 @@ async def entry_handle(
                     ws, session_id, text,
                     route=str(decision.get("route") or "work"),
                     task_hint=str(decision.get("task_hint") or ""),
+                    project_id=_active_project_id_for_session(session_id) or "",
                     now=now_ms,
                 )
             except Exception:
                 pass
         return {"route": decision.get("route") or "work", "reply": None, "decision": decision}
-    reply = await companion_reply(
-        text, session_id, decision=decision, llm=llm, workspace=workspace, now_ms=now_ms, on_step=on_step
+    structured = await companion_reply_structured(
+        text, session_id, decision=decision, llm=llm, workspace=workspace, now_ms=now_ms, on_step=on_step,
     )
-    return {"route": "companion", "reply": reply, "decision": decision}
+    return {
+        "route": "companion",
+        "reply": str(structured.get("reply") or ""),
+        "segments": structured.get("segments") or [],
+        "decision": decision,
+    }
 
 
 __all__ = [
     "parse_meta_decision", "fallback_decision", "build_state_sheet", "search_memory",
     "recall_for_decision", "build_companion_system_prompt", "meta_decide",
-    "companion_reply", "entry_handle", "build_meta_prompt_for_test",
+    "companion_reply", "companion_reply_structured", "parse_structured_companion_reply", "entry_handle", "build_meta_prompt_for_test",
 ]
 
 # 供测试查看实际提示词

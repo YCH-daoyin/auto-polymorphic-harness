@@ -134,7 +134,16 @@ def test_generation_problem_explains_each_gap(monkeypatch: pytest.MonkeyPatch, d
     assert mg.generation_problem("video") is None
     monkeypatch.setenv("VIDEO_GEN_PROTOCOL", "bytedance")
     monkeypatch.setenv("VIDEO_GEN_API_BASE", "https://openrouter.ai/api/v1")
-    assert "not one of them" in (mg.generation_problem("video") or "")
+    assert mg.generation_problem("video") is None
+    assert mg.slot_settings("video").backend == gt.OPENROUTER
+    # Any other OpenAI-compatible gateway is rejected before generation, not at the first call.
+    monkeypatch.setenv("VIDEO_GEN_API_BASE", "https://gateway.example.com/v1")
+    assert mg.slot_settings("video").backend is None
+    assert "is not one of them" in (mg.generation_problem("video") or "")
+    monkeypatch.setenv("VIDEO_GEN_PROTOCOL", "openrouter")
+    assert mg.generation_problem("video") is None
+    monkeypatch.setenv("VIDEO_GEN_PROTOCOL", "bytedance")
+    monkeypatch.setenv("VIDEO_GEN_API_BASE", "https://openrouter.ai/api/v1")
     monkeypatch.setenv("VIDEO_GEN_API_KEY", "")
     assert "not configured" in (mg.generation_problem("video") or "")
     monkeypatch.setenv("VIDEO_GEN_ENABLED", "false")
@@ -148,6 +157,29 @@ def test_vllm_omni_slot_needs_only_the_url(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("VIDEO_GEN_API_BASE", "http://127.0.0.1:8091/v1")
     monkeypatch.setenv("VIDEO_GEN_PROTOCOL", "vllm-omni")
     assert mg.generation_problem("video") is None
+
+
+@pytest.mark.parametrize(("protocol", "seconds"), [("dashscope", 1800), ("vllm-omni", 7200)])
+async def test_polling_uses_the_video_tool_timeout(
+    monkeypatch: pytest.MonkeyPatch, dashscope_video_slot: None, protocol: str, seconds: int
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("VIDEO_GEN_PROTOCOL", protocol)
+    pending = "Video job test is still running."
+    monkeypatch.setattr(mg.gen_toolkits, "submit_video", AsyncMock(return_value=pending))
+    check = AsyncMock(return_value=pending)
+    monkeypatch.setattr(mg.gen_toolkits, "check_video", check)
+    monkeypatch.setattr(mg, "_VIDEO_POLL_SECONDS", 0)
+    clock = iter([0, seconds - 1, seconds])
+    monkeypatch.setattr(mg, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+
+    request = mg.DesignerVideoRequest(prompt="shot", aspect_ratio="16:9", resolution="720P")
+    result = await mg.generate_video(request)
+    assert mg.video_tool_timeout_seconds() == seconds
+    assert f"did not finish within {seconds}s" in result["error"]
+    check.assert_awaited_once()
 
 
 def test_generate_video_waits_for_the_job(
@@ -242,6 +274,9 @@ def test_generate_video_reports_backend_errors_and_bad_references(
         ("MiniMax-H3-Max", 4, 5),
         ("MiniMax-H3", 4, 4),
         ("MiniMax-H3", 30, 15),
+        ("MiniMax-H3-Highspeed", 4, 4),
+        ("MiniMax-H3-Lite", 4, 4),
+        ("MiniMax-H3-Lite", 30, 15),
         ("doubao-seedance-2-5-260628", 25, 25),
         ("wan3.0-video", 1, 2),
     ],

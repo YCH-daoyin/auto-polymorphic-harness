@@ -1,9 +1,11 @@
 Auto-Polymorphic Harness (modified distribution of JiuwenSwarm / WorkSwarm)
 Copyright (c) the respective JiuwenSwarm contributors and this fork's contributors.
 
-This repository is based on JiuwenSwarm / WorkSwarm 0.2.5.beta1 under the Apache License, Version 2.0.
+This repository is based on JiuwenSwarm / WorkSwarm 0.2.12.alpha1 under the Apache License, Version 2.0.
 Upstream source: https://github.com/openJiuwen-ai/jiuwenswarm
 Modifications: auto-polymorphic per-turn routing, request-level execution profiles, task ledger,
-design handoff/relay, route probe UI, and related fixes. See AUTO_POLYMORPHIC_HARNESS.md.
+design handoff/relay, route probe UI, project scope and session segments, on-demand skill loading,
+line-scoped memory capsules (Memory V3 Phase 1), realtime TTS/viseme plumbing and related fixes.
+See AUTO_POLYMORPHIC_HARNESS.md.
 
 Licensed under the Apache License, Version 2.0 (see LICENSE). No endorsement by upstream is implied.

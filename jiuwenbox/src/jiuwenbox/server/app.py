@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from jiuwenbox.logging_config import configure_logging
 from jiuwenbox import __version__
+from jiuwenbox.perf_trace import configure_from_env as configure_perf_trace
 from jiuwenbox.server.auth import BearerTokenAuthMiddleware, get_configured_token
 from jiuwenbox.server.audit_logger import AuditLogger
 from jiuwenbox.models.sandbox import InvalidJobIdError, InvalidSandboxIdError
@@ -31,6 +32,7 @@ from jiuwenbox.server.policy_reader import PolicyReader
 from jiuwenbox.server.proxy_manager import ProxyManager
 from jiuwenbox.server.policy_engine import PolicyValidationError
 from jiuwenbox.server.runtime.process import enable_child_subreaper
+from jiuwenbox.supervisor.cgroup import cleanup_orphaned_cgroups
 from jiuwenbox.supervisor.network import cleanup_orphaned_uplinks
 
 # Operator-facing env: when set, the audit JSONL is persisted to this
@@ -74,6 +76,18 @@ async def _cleanup_orphaned_sandbox_network(reason: str) -> None:
         await asyncio.to_thread(cleanup_orphaned_uplinks, reason=reason)
     except Exception:  # noqa: BLE001
         logger.exception("orphan network cleanup (%s) failed", reason)
+
+
+async def _cleanup_orphaned_sandbox_cgroups(reason: str) -> None:
+    """Sweep leftover ``/sys/fs/cgroup/.../jiuwenbox/<id>`` dirs from a crash.
+
+    Best-effort: a failure here must not abort startup. Workers set
+    ``JIUWENBOX_SKIP_ORPHAN_NET_CLEANUP`` and skip this sweep.
+    """
+    try:
+        await asyncio.to_thread(cleanup_orphaned_cgroups, reason=reason)
+    except Exception:  # noqa: BLE001
+        logger.exception("orphan cgroup cleanup (%s) failed", reason)
 
 
 _sandbox_manager: SandboxManager | None = None
@@ -242,17 +256,17 @@ def get_sandbox_manager() -> SandboxManager:
 def _chmod_uds_socket_if_any() -> None:
     """启动后给 UDS socket 文件打权限位.
 
-    背景: uvicorn 自己创建 UDS 时不暴露 ``--uds-mode`` flag, 落地权限完全由
-    进程 umask 决定 (典型容器内 root umask=022 -> 0755), 这对宿主机非 root
-    用户经常不够友好。launcher 会把 socket 路径写进 ``JIUWENBOX_UDS_PATH``;
-    本函数在 lifespan startup 阶段读一次 ``JIUWENBOX_UDS_MODE`` (默认 0666)
-    做一次同步 ``chmod``。socket 文件由 uvicorn 在监听阶段已经创建, 这里
-    无需 polling。任何失败仅 warn, 不阻塞服务起动。
+    uvicorn 自己创建 UDS 时不暴露 mode, 落地权限由进程 umask 决定
+    (典型 umask=022 -> 0644)。launcher 会把 socket 路径写进
+    ``JIUWENBOX_UDS_PATH``; 本函数在 lifespan startup 阶段读一次
+    ``JIUWENBOX_UDS_MODE`` (默认 0600, 仅属主可读写) 做一次同步 ``chmod``。
+    socket 文件由 uvicorn 在监听阶段已经创建, 这里无需 polling。任何失败
+    仅 warn, 不阻塞服务起动。
     """
     uds_path = os.environ.get("JIUWENBOX_UDS_PATH")
     if not uds_path:
         return
-    mode_str = os.environ.get("JIUWENBOX_UDS_MODE", "0666")
+    mode_str = os.environ.get("JIUWENBOX_UDS_MODE", "0600")
     try:
         mode_value = int(mode_str, 8)
     except ValueError as exc:
@@ -275,6 +289,8 @@ def _chmod_uds_socket_if_any() -> None:
 @asynccontextmanager
 async def lifespan(_application: FastAPI):
     global _sandbox_manager, _proxy_manager, _proxy_only_mode
+    # Only opens a log when jiuwenbox-server was started with --perf.
+    configure_perf_trace()
     # Both of these have to run after uvicorn has spun up its event loop -
     # ``set_default_executor`` requires a running loop, and raising NOFILE is
     # only effective within the live process. They are also independent of
@@ -311,6 +327,7 @@ async def lifespan(_application: FastAPI):
         # from a previous ungraceful stop are not. Sweep them before any new
         # sandbox can collide with a stale ``jbx-*`` name or occupy a /30.
         await _cleanup_orphaned_sandbox_network("startup")
+        await _cleanup_orphaned_sandbox_cgroups("startup")
         _sandbox_manager = _build_sandbox_manager(policy_reader=policy_reader)
         # Wire the SIGCHLD-driven zombie reaper onto the running uvicorn
         # loop. Failure is non-fatal: the manager logs and the server keeps
@@ -333,6 +350,14 @@ async def lifespan(_application: FastAPI):
                 "start_idle_reaper failed during lifespan startup; idle sandboxes "
                 "will not be auto-reaped",
             )
+        start_warm_pool = getattr(_sandbox_manager.runtime, "start_warm_pool", None)
+        if start_warm_pool is not None:
+            try:
+                await asyncio.to_thread(start_warm_pool, _sandbox_manager.policy)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "Warm pool failed to start; sandbox create stays on the cold path",
+                )
     _proxy_manager = ProxyManager(policy_reader=policy_reader)
     logger.info("box-server started (version %s)", __version__)
     if get_configured_token() is not None:
@@ -364,6 +389,11 @@ async def lifespan(_application: FastAPI):
         # leak. Tear the uplinks down before that wait.
         try:
             if _sandbox_manager is not None:
+                stop_warm_pool = getattr(
+                    _sandbox_manager.runtime, "stop_warm_pool", None,
+                )
+                if stop_warm_pool is not None:
+                    await asyncio.to_thread(stop_warm_pool)
                 await asyncio.to_thread(_sandbox_manager.drop_all_host_uplinks)
         except Exception:  # noqa: BLE001
             logger.exception("drop_all_host_uplinks failed during lifespan shutdown")

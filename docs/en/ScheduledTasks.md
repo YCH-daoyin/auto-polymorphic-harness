@@ -95,6 +95,8 @@ minute hour day month weekday
 
 > **Timeout Note**: Both normal modes like `agent.fast` and Team modes like `team`/`team.plan`/`code.team` default to 3600 seconds (1 hour). If you need a longer execution time, you can set it when creating.
 
+> **Session Activity**: Web metadata combines the current user's active cron execution on this Gateway with Web interaction activity and returns consistent `is_processing` and `status` fields. Waiting for a scheduled trigger, finished executions, and result delivery do not count as active execution. Stopping a task closes its cron receive stream after the backend confirms cancellation. Set `timeout_seconds=600` explicitly when testing a ten-minute timeout.
+
 5. Click **Create**, the task will take effect automatically
 
 **Project归属:**
@@ -103,9 +105,9 @@ The task is automatically assigned to the project matching `project_dir` (falls 
 
 **Storage Location:**
 
-Scheduled task configurations are saved at:
+The personal edition’s file backend stores scheduled tasks in the following Gateway-managed file by default. The enterprise edition uses a database.
 ```
-~/.jiuwenswarm/agent/home/cron_jobs.json
+~/.jiuwenswarm/profile/gateway/cron/cron_jobs.json
 ```
 
 ### Execution Session Status
@@ -187,6 +189,8 @@ Each cron execution creates a session. The following fields link tasks and sessi
 - Task → session: use `last_session_id` from `cron.job.get`
 - Session → task: filter by `cron_id` via `project.get_cron_sessions`
 - Project view: `project.get_sessions` (regular) + `project.get_cron_sessions` (cron) are mutually exclusive
+
+A scheduled task cannot create another scheduled task during its run. In single-agent normal Work mode, the standalone instruction “Create a recurring reminder to remind me to drink water” gets a reply explaining the restriction. Create a separate task from the Scheduled Tasks page.
 
 ---
 

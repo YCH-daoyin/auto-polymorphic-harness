@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import PanelCollapseIcon from '../../assets/panel-collapse.svg?react';
 import { COMPANION_UI_PROFILE } from '../../config/companionUiProfile';
 import { webClient } from '../../services/webClient';
 import type { NewConversationOptions } from './ConversationSidebar';
+import MoziLiveFace from '../../plugins/mozi-live/MoziLiveFace';
 import './ConversationSidebar.css';
+
+const Mozi3DAvatar = lazy(() => import('../../plugins/mozi3d/Mozi3DAvatar'));
 
 export interface MoziRailSidebarProps {
   activeSessionId: string | null;
@@ -104,6 +107,14 @@ export function MoziRailSidebar(props: MoziRailSidebarProps) {
   const showOverlay = floating && !collapsed && !peek;
 
   const [probe, setProbe] = useState<ProbeState | null>(null);
+  const [avatar3dEnabled, setAvatar3dEnabled] = useState<boolean>(() => {
+    try { return window.localStorage.getItem('mozi.avatar3d.enabled') === '1'; } catch { return false; }
+  });
+  const [liveFaceEnabled, setLiveFaceEnabled] = useState<boolean>(() => {
+    try { return window.localStorage.getItem('mozi.avatarLive.enabled') !== '0'; } catch { return true; }
+  });
+  const [vrmUrl, setVrmUrl] = useState<string>(COMPANION_UI_PROFILE.modelSrc || '');
+  useEffect(() => () => { if (vrmUrl) URL.revokeObjectURL(vrmUrl); }, [vrmUrl]);
   const [lit, setLit] = useState(0);
   const [probeCollapsed, setProbeCollapsed] = useState<boolean>(() => {
     try {
@@ -299,10 +310,67 @@ export function MoziRailSidebar(props: MoziRailSidebarProps) {
           )}
 
           <div className="moxxiaoyu-sidebar mozi-rail__portrait" aria-label="墨小鱼" data-testid="moxxiaoyu-sidebar">
-            <div className="moxxiaoyu-sidebar__frame">
-              <img className="moxxiaoyu-sidebar__portrait" src={COMPANION_UI_PROFILE.portraitSrc} alt={COMPANION_UI_PROFILE.assistantName} />
+            <div className="moxxiaoyu-sidebar__frame" data-mode={avatar3dEnabled ? '3d' : liveFaceEnabled ? 'live' : 'static'}>
+              {avatar3dEnabled ? (
+                <Suspense fallback={<img className="moxxiaoyu-sidebar__portrait" src={COMPANION_UI_PROFILE.portraitSrc} alt={COMPANION_UI_PROFILE.assistantName} />}>
+                  <Mozi3DAvatar
+                    modelUrl={vrmUrl}
+                    portraitSrc={COMPANION_UI_PROFILE.portraitSrc}
+                    assistantName={COMPANION_UI_PROFILE.assistantName}
+                  />
+                </Suspense>
+              ) : (
+                <MoziLiveFace
+                  portraitSrc={COMPANION_UI_PROFILE.portraitSrc}
+                  assistantName={COMPANION_UI_PROFILE.assistantName}
+                  enabled={liveFaceEnabled}
+                />
+              )}
             </div>
             <span className="moxxiaoyu-sidebar__name">{COMPANION_UI_PROFILE.assistantName}</span>
+            <div className="mozi-avatar-mode">
+              {!avatar3dEnabled && (
+                <button
+                  type="button"
+                  className="mozi-avatar-mode__btn"
+                  data-testid="mozi-avatar-live-toggle"
+                  onClick={() => {
+                    const next = !liveFaceEnabled;
+                    setLiveFaceEnabled(next);
+                    try { window.localStorage.setItem('mozi.avatarLive.enabled', next ? '1' : '0'); } catch { /* ignore */ }
+                  }}
+                >
+                  {liveFaceEnabled ? '回静态' : '口型'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="mozi-avatar-mode__btn"
+                data-testid="mozi-avatar-3d-toggle"
+                onClick={() => {
+                  const next = !avatar3dEnabled;
+                  setAvatar3dEnabled(next);
+                  try { window.localStorage.setItem('mozi.avatar3d.enabled', next ? '1' : '0'); } catch { /* ignore */ }
+                }}
+              >
+                {avatar3dEnabled ? (liveFaceEnabled ? '回口型' : '回静态') : '3D 尝试'}
+              </button>
+              {avatar3dEnabled && (
+                <label className="mozi-avatar-mode__btn mozi-avatar-mode__file">
+                  选 VRM
+                  <input
+                    type="file"
+                    accept=".vrm,.glb"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) setVrmUrl(URL.createObjectURL(file));
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              )}
+            </div>
           </div>
 
           <section

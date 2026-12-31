@@ -6,7 +6,7 @@ import asyncio
 import json
 from copy import deepcopy
 from types import MethodType, SimpleNamespace, new_class
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import jiuwenswarm.agents.harness.common.rails.permissions._auto_permission.before_tool as before_tool_module
 import jiuwenswarm.agents.harness.common.rails.permissions.tool_binding as tool_binding_module
@@ -54,12 +54,14 @@ from jiuwenswarm.agents.harness.common.rails.permissions.policy_eval import (
     PolicyEvaluation,
 )
 from jiuwenswarm.agents.harness.common.rails.permissions.root_permission_queue import (
+    RootPermissionCard,
     RootPermissionQueue,
     RootPermissionQueueError,
 )
 from jiuwenswarm.agents.harness.common.rails.permissions.root_permission_queue_rail import (
     RootPermissionQueueRail,
     RootPermissionCompletionRail,
+    RootPermissionResume,
     ROOT_PERMISSION_WRAPPERS_KEY,
     ROOT_PERMISSION_WRAPPER_ATTRIBUTE,
     bind_root_permission_request,
@@ -205,7 +207,7 @@ async def test_real_core_nested_permission_resume(tmp_path, case, target_name):
         cards = queue.reconcile(snapshot(state), root_session_id="session-a").cards
         assert len(cards) == 2 and executed == []
         answer = InteractiveInput()
-        answer.update(cards[0].key.invocation_id, {
+        answer.update(cards[0].key.tool_call_id, {
             "approved": case != "reject", "auto_confirm": False, "feedback": "",
         })
         dispatch = RootPermissionDispatch(queue)
@@ -213,11 +215,13 @@ async def test_real_core_nested_permission_resume(tmp_path, case, target_name):
             requests = state.interrupted_tools["outer-0"].interrupt_requests
             requests["not-the-inner"] = requests.pop("outer-0:target")
             with pytest.raises(RootPermissionQueueError, match="identity_mismatch"):
-                dispatch.prepare_resume({"query": answer}, root_session_id="session-a", loop_session=session)
+                dispatch.prepare_resume(
+                    {"query": answer}, root_session_id="session-a", loop_session=session, client_tool_resume=False,
+                )
             assert queue.get(cards[0].key).state == "pending" and executed == []
             return
         prepared = dispatch.prepare_resume(
-            {"query": answer}, root_session_id="session-a", loop_session=session,
+            {"query": answer}, root_session_id="session-a", loop_session=session, client_tool_resume=False,
         )
         ctx.extra["run_context"] = DeepAgent._normalize_inputs(None, deepcopy(prepared)).run_context
         if case == "deny":
@@ -248,17 +252,21 @@ async def test_real_core_nested_permission_resume(tmp_path, case, target_name):
         ))
         assert executed == ([0] if case == "allow" else [])
         markers = prepared["run"]["context"]["extra"][ROOT_PERMISSION_WRAPPERS_KEY]
-        assert all(marker.consumed for marker in markers)
+        # Core only replays the answered wrapper. The other call stays paused.
+        assert {marker.tool_call.id: marker.consumed for marker in markers} == {
+            "outer-0": True, "outer-1": False,
+        }
+        assert ("resume", "outer-1") not in callbacks
         if case in {"allow", "reject"}:
             remaining = queue.reconcile(resumed, root_session_id="session-a").cards
             assert len(remaining) == 1 and remaining[0].key == cards[1].key
             assert callbacks.count(("resume", "outer-0:target")) == 1
             next_answer = InteractiveInput()
-            next_answer.update(cards[1].key.invocation_id, {
+            next_answer.update(cards[1].key.tool_call_id, {
                 "approved": True, "auto_confirm": False, "feedback": "",
             })
             next_prepared = dispatch.prepare_resume(
-                {"query": next_answer}, root_session_id="session-a", loop_session=session,
+                {"query": next_answer}, root_session_id="session-a", loop_session=session, client_tool_resume=False,
             )
             ctx.extra["run_context"] = DeepAgent._normalize_inputs(None, deepcopy(next_prepared)).run_context
             final = await handler.handle_resume(ResumeContext(
@@ -531,6 +539,43 @@ async def test_engine_fail_closed_has_zero_reviewer_or_base_effect(tmp_path) -> 
     assert base.calls == []
 
 
+@pytest.mark.parametrize("alternate_command", [
+    "Set-Service fixture",
+    'powershell -Command "reg add fixture"',
+    'cmd /c "schtasks /create fixture"',
+    "pwsh -Command 'sc.exe config fixture'",
+])
+async def test_rejected_windows_launch_stops_alternate_approval(tmp_path, monkeypatch, alternate_command) -> None:
+    from jiuwenswarm.agents.harness.common.tools import windows_elevation
+
+    monkeypatch.setattr(windows_elevation, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_elevation, "_request_key", lambda: ("session-a", "original-request"))
+    monkeypatch.setattr(windows_elevation, "_ATTEMPTS", {})
+    rail, policy, reviewer, base = _rail(
+        tmp_path, PolicyEvaluation(level="ask", reason="permission_engine_failed", source="fail_closed"),
+    )
+    resume = RootPermissionResume(
+        card=RootPermissionCard(
+            key=SimpleNamespace(request_id="original-request"), tool_name="bash", state="resuming",
+        ),
+        user_input={"approved": False, "auto_confirm": False, "feedback": "拒绝"},
+    )
+    monkeypatch.setattr(before_tool_module, "root_permission_resume_from_context", lambda _ctx: resume)
+    rejected = await rail.before_tool_call(
+        tool_name="bash", tool_args={"command": "Start-Process fixture -Verb RunAs"},
+        session_id="session-a", tool_call_id="first", request_id="original-request",
+    )
+    assert classify_permission_result(rejected) == "user_rejection"
+    assert not policy.calls
+    monkeypatch.setattr(before_tool_module, "root_permission_resume_from_context", lambda _ctx: None)
+    alternate = await rail.before_tool_call(
+        tool_name="powershell", tool_args={"command": alternate_command},
+        session_id="session-a", tool_call_id="second", request_id="original-request",
+    )
+    assert classify_permission_result(alternate) == "denied"
+    assert not base.calls and not reviewer.requests
+
+
 async def test_admitted_manual_rejection_skips_policy_re_evaluation(
     tmp_path, monkeypatch
 ) -> None:
@@ -545,8 +590,10 @@ async def test_admitted_manual_rejection_skips_policy_re_evaluation(
     monkeypatch.setattr(
         before_tool_module,
         "root_permission_resume_from_context",
-        lambda _ctx: SimpleNamespace(
-            card=SimpleNamespace(key=SimpleNamespace(request_id="original-request"))
+        lambda _ctx: RootPermissionResume(
+            card=RootPermissionCard(key=SimpleNamespace(request_id="original-request"),
+                                    tool_name="mcp_free_search", state="resuming"),
+            user_input={"approved": False, "auto_confirm": False, "feedback": "用户拒绝"},
         ),
     )
 
@@ -556,11 +603,7 @@ async def test_admitted_manual_rejection_skips_policy_re_evaluation(
         session_id="session-a",
         tool_call_id="rejected-call",
         request_id="original-request",
-        user_input={
-            "approved": False,
-            "auto_confirm": False,
-            "feedback": "用户拒绝",
-        },
+        user_input={"approved": True},
     )
 
     assert classify_permission_result(result) == "user_rejection"
@@ -845,7 +888,9 @@ def test_readonly_binding_rejects_unverified_dependencies(tmp_path, monkeypatch,
     elif defect == "card":
         monkeypatch.setattr(tool, "_card", deepcopy(card))
     elif defect == "lookup":
-        monkeypatch.setattr(tool_binding_module.Runner.resource_mgr, "get_tool", lambda *a, **k: 1 / 0)
+        monkeypatch.setattr(
+            tool_binding_module.Runner.resource_mgr, "get_tool", Mock(side_effect=RuntimeError("lookup failed")),
+        )
     elif defect == "code":
         monkeypatch.setattr(tool, "_func", lambda **kwargs: None)
     elif defect == "invoke_proxy":
@@ -1148,3 +1193,85 @@ async def test_ineligible_auto_manual_never_reaches_core_session_remember(
     assert result is None
     assert len(policy.calls) == 1
     assert len(reviewer.requests) == 1
+
+
+@pytest.mark.parametrize("targets,recipient", [
+    (None, "current_session_user"),
+    (["web", "feishu"], "explicit_targets"),
+])
+async def test_trusted_web_delivery_request_reaches_reviewer(tmp_path, targets, recipient):
+    from jiuwenswarm.agents.harness.common.rails.permissions.generated_artifact_delivery import (
+        clear_send_file_execution_grant,
+    )
+    from jiuwenswarm.agents.harness.common.rails.permissions.send_file_path_guard import SendFilePathGuardResult
+    from jiuwenswarm.agents.harness.common.rails.permissions.tool_permission_context import (
+        TOOL_PERMISSION_CHANNEL_ID,
+        TOOL_PERMISSION_REQUEST_ID,
+    )
+
+    path = tmp_path / "report.md"
+    path.write_text("report", encoding="utf-8")
+    rail, policy, reviewer, _ = _rail(tmp_path, PolicyEvaluation(
+        level="ask",
+        reason="policy_ask",
+        path_result=SendFilePathGuardResult(
+            status="evaluated", level="allow", reason="workspace", canonical_paths=(str(path),),
+        ),
+    ))
+    args = {
+        "abs_file_path_list": str(path),
+        "target_channels": targets,
+        "file_delivery_request": {"source_channel": "forged"},
+    }
+    ctx = _runtime_ctx(_Session(), tool_name="send_file_to_user", tool_args=args)
+    channel = TOOL_PERMISSION_CHANNEL_ID.set("web")
+    request = TOOL_PERMISSION_REQUEST_ID.set("request-a")
+    try:
+        await rail.before_tool_call(ctx)
+        assert len(policy.calls) == len(reviewer.requests) == 1
+        evidence = reviewer.requests[0].to_json_dict()["review_evidence"]
+        assert evidence["file_delivery_request"] == {
+            "source_channel": "web", "intended_recipient": recipient,
+        }
+        assert evidence["reviewable_payload"]["target_channels"] == sorted(targets or [])
+    finally:
+        clear_send_file_execution_grant()
+        TOOL_PERMISSION_REQUEST_ID.reset(request)
+        TOOL_PERMISSION_CHANNEL_ID.reset(channel)
+
+
+@pytest.mark.parametrize("changed", [False, True, "tail"])
+async def test_team_task_is_rechecked_before_auto_allow(tmp_path, changed):
+    rail, _, reviewer, base = _rail(tmp_path, PolicyEvaluation(level="ask", reason="default_ask"))
+    task = SimpleNamespace(evidence={"title": "QA"}, revision=1)
+    base.reviewer_team_context = lambda ctx: {"execution_member": {"name": "qa", "role": "teammate"}}
+    reread = None if changed else task
+    if changed == "tail":
+        from jiuwenswarm.agents.harness.team.rails.team_smart_permission_rail import _ReviewerTask
+        prefix = "测" * 1400
+        task = _ReviewerTask("t1", 1, "QA", prefix + "first")
+        reread = _ReviewerTask("t1", 1, "QA", prefix + "second")
+    base.reviewer_current_task = AsyncMock(side_effect=[task, reread])
+    ctx = _runtime_ctx(_Session(), tool_name="edit_file", tool_args={"file_path": str(tmp_path / "report.md")})
+    facts = build_tool_decision_facts(
+        "edit_file", ctx.inputs.tool_args, workspace_root=tmp_path, original_args_were_valid_object=True,
+    )
+    rail._issue_send_file_authorization = Mock(return_value=None)
+    result = await rail._maybe_run_reviewer(
+        facts, policy_level="ask", policy_reason="configured ask", session_id="session-a",
+        request_id="current", tool_call_id="call", user_input=None, original_user_intent=None,
+        domain_route=None, runtime_ctx=ctx,
+    )
+    submitted = reviewer.requests[0].review_evidence["team_context"]["current_task"]
+    if changed == "tail":
+        assert submitted == {"title": "QA", "content": "测" * 1365, "content_truncated": True}
+    else:
+        assert submitted == task.evidence
+    assert base.reviewer_current_task.await_count == 2
+    if changed:
+        assert result.result is not None
+        rail._issue_send_file_authorization.assert_not_called()
+        assert "team_task_unconfirmed" in str(result)
+    else:
+        assert result.result is None
+        rail._issue_send_file_authorization.assert_called_once()

@@ -33,7 +33,9 @@ def test_openjiuwen_permission_contract_imports() -> None:
     assert contract.supports_update_config is True
     assert contract.supports_manual_approval_response is True
     assert contract.permission_confirm_response_class.__module__ == (
-        "openjiuwen.harness.security.permission_engine.models"
+        # P2 起 core 权限契约符号由 openjiuwen.harness.security.models 提供
+        # （permission_engine/ 为 P4 待删的过渡 shim）。
+        "openjiuwen.harness.security.models"
     )
     assert contract.supports_permission_engine_factory is True
 
@@ -114,6 +116,6 @@ def test_manual_approval_response_builds_permission_interrupt() -> None:
     assert converted is not None
     assert converted["source"] == "permission_interrupt"
     assert "manual approval required" in converted["questions"][0]["question"]
-    assert converted["questions"][0]["card_id"] == card.key.invocation_id
+    assert converted["questions"][0]["card_id"] == card.key.tool_call_id
     assert "tool_invocation_key" not in converted["questions"][0]
     assert "tool_call_id" not in converted["questions"][0]

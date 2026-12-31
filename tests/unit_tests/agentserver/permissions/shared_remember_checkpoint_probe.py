@@ -24,7 +24,7 @@ async def run(root: Path, permanent: bool, phase: str) -> None:
     from openjiuwen.core.single_agent.rail.base import InvokeInputs
     from openjiuwen.core.session.interaction.interactive_input import InteractiveInput
     from jiuwenswarm.common import config
-    from jiuwenswarm.common.utils import get_checkpoint_dir
+    from jiuwenswarm.common.paths import get_checkpoint_dir
     from jiuwenswarm.runtime.checkpointer import ensure_persistent_checkpointer, close_persistent_checkpointer
     from jiuwenswarm.agents.harness.common.rails.permissions import permissions_layers as layers
     from jiuwenswarm.agents.harness.common.rails.permissions.root_permission_queue import RootPermissionQueue
@@ -70,7 +70,7 @@ async def run(root: Path, permanent: bool, phase: str) -> None:
                 }
                 card = queue.reconcile(snapshot, root_session_id=session.get_session_id()).cards[0]
                 answer = InteractiveInput()
-                answer.update(card.key.invocation_id, {"approved": True, "auto_confirm": True, "persist_allow": permanent})
+                answer.update(card.key.tool_call_id, {"approved": True, "auto_confirm": True, "persist_allow": permanent})
                 reserved = queue.reserve_answer(session.get_session_id(), answer)
                 calls = []
                 async def execute(resume_ctx, tool_calls, sdk_session, _context):

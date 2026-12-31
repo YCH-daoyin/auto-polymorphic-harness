@@ -12,7 +12,7 @@ from typing import Any
 
 from openjiuwen.core.runner.callback import AbortError
 from openjiuwen.core.single_agent.interrupt.exception import ToolInterruptException
-from openjiuwen.core.single_agent.interrupt.state import RESUME_USER_INPUT_KEY
+from openjiuwen.core.single_agent.interrupt.state import RESUME_INTERRUPT_ANSWERS_KEY, RESUME_USER_INPUT_KEY
 from openjiuwen.core.single_agent.rail.base import (
     AgentCallbackContext,
     AgentRail,
@@ -133,7 +133,12 @@ def bind_root_permission_request(
 def reset_root_permission_request(
     token: Token[RootPermissionRequestBinding | None | object],
 ) -> None:
-    _ROOT_BINDING.reset(token)
+    try:
+        _ROOT_BINDING.reset(token)
+    except ValueError:
+        # The response stream may be closed by a cancellation task rather
+        # than the request task that created this binding.
+        pass
 
 
 def current_root_permission_queue() -> RootPermissionQueue | None:
@@ -299,8 +304,6 @@ class RootPermissionQueueRail(AgentRail):
                 tool_name=tool_name,
             )
             card = claim.card
-            if self._answer_claimed is not None:
-                self._answer_claimed(card.key)
         setattr(ctx, TOOL_INVOCATION_CONTEXT_ATTRIBUTE, card.key)
         if user_input is not _UNBOUND:
             if claim.quarantined:
@@ -309,8 +312,10 @@ class RootPermissionQueueRail(AgentRail):
             setattr(
                 ctx,
                 ROOT_PERMISSION_RESUME_ATTRIBUTE,
-                RootPermissionResume(card, user_input),
+                RootPermissionResume(card, claim.payload),
             )
+            if self._answer_claimed is not None:
+                self._answer_claimed(card.key)
             return
         if card.state == "pending":
             if card.request is None:
@@ -429,9 +434,19 @@ class RootPermissionCompletionRail(AgentRail):
 
 
 def _resume_input(ctx: AgentCallbackContext, tool_call_id: str) -> Any:
+    """The answer this resume gives the call, however the host addressed it.
+
+    The interrupt handler attributes an answer sent by interrupt id or by tool
+    call id to the call; an answer carried over from an earlier round is not
+    this resume's. Without an attribution, read the raw resume input.
+    """
     extra = getattr(ctx, "extra", None)
     if not isinstance(extra, Mapping):
         return _UNBOUND
+    fresh = [answer for answer in extra.get(RESUME_INTERRUPT_ANSWERS_KEY, {}).get(tool_call_id, {}).values()
+             if not answer.carried]
+    if fresh:
+        return fresh[-1].value
     for name in (ROOT_PERMISSION_QUEUE_USER_INPUT_KEY, RESUME_USER_INPUT_KEY):
         if name not in extra:
             continue

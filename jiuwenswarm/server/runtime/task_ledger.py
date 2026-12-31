@@ -8,12 +8,73 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
+
+def _resolve_active_project_id(session_id: str) -> str | None:
+    """Resolve the session's active project_id for ledger isolation."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    try:
+        from jiuwenswarm.common.active_project import active_project_context
+        from jiuwenswarm.server.runtime.session.session_metadata import get_session_metadata
+
+        metadata = get_session_metadata(sid, cache_bust=False, enable_writeback=False)
+        if not isinstance(metadata, dict):
+            return None
+        if not (
+            metadata.get("active_project_id")
+            or metadata.get("active_project_dir")
+            or metadata.get("project_id")
+            or metadata.get("project_dir")
+        ):
+            return None
+        ctx = active_project_context(metadata)
+        return str(ctx.get("project_id") or ctx.get("project_dir") or "")
+    except Exception:
+        return None
+
 _DB_NAME = "task_ledger.db"
+
+# Schema/WAL initialization runs once per database path per process.  Doing
+# `PRAGMA journal_mode=WAL` + six CREATE TABLE statements on every connect
+# (observe_harness_event opens a connection per harness event, synchronously
+# on the worker event loop) churns schema locks and can block the loop until
+# the supervisor watchdog kills the worker.
+_INITIALIZED_PATHS: set[str] = set()
+_INIT_LOCK = threading.Lock()
+
+_SCHEMA_DDL = (
+    "CREATE TABLE IF NOT EXISTS tasks ("
+    "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, project_id TEXT NOT NULL DEFAULT '', "
+    "route TEXT, title TEXT, goal TEXT, "
+    "acceptance TEXT, status TEXT NOT NULL DEFAULT 'active', next_step TEXT, "
+    "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER)",
+    "CREATE TABLE IF NOT EXISTS task_steps ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, seq INTEGER NOT NULL, "
+    "title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', detail TEXT, "
+    "verification TEXT, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS task_artifacts ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT, path TEXT, "
+    "summary TEXT, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS task_decisions ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, decision TEXT NOT NULL, "
+    "reason TEXT, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS task_attempts ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, attempt TEXT NOT NULL, "
+    "result TEXT, error TEXT, created_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS task_lessons ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, lesson TEXT NOT NULL, "
+    "confirmed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)",
+)
 
 
 def ledger_path(workspace: Path) -> Path:
@@ -22,43 +83,29 @@ def ledger_path(workspace: Path) -> Path:
 
 def _connect(workspace: Path) -> sqlite3.Connection:
     path = ledger_path(workspace)
+    key = str(path)
+    existed = path.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=10)
+    conn = sqlite3.connect(key, timeout=10)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS tasks ("
-        "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, route TEXT, title TEXT, goal TEXT, "
-        "acceptance TEXT, status TEXT NOT NULL DEFAULT 'active', next_step TEXT, "
-        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, closed_at INTEGER)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS task_steps ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, seq INTEGER NOT NULL, "
-        "title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', detail TEXT, "
-        "verification TEXT, updated_at INTEGER NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS task_artifacts ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT, path TEXT, "
-        "summary TEXT, created_at INTEGER NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS task_decisions ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, decision TEXT NOT NULL, "
-        "reason TEXT, created_at INTEGER NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS task_attempts ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, attempt TEXT NOT NULL, "
-        "result TEXT, error TEXT, created_at INTEGER NOT NULL)"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS task_lessons ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, lesson TEXT NOT NULL, "
-        "confirmed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)"
-    )
-    conn.commit()
+    if key not in _INITIALIZED_PATHS or not existed:
+        with _INIT_LOCK:
+            if key not in _INITIALIZED_PATHS or not existed:
+                conn.execute("PRAGMA journal_mode=WAL")
+                for ddl in _SCHEMA_DDL:
+                    conn.execute(ddl)
+                try:
+                    columns = {
+                        row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+                    }
+                    if "project_id" not in columns:
+                        conn.execute(
+                            "ALTER TABLE tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT ''"
+                        )
+                except Exception:
+                    logger.debug("task_ledger project_id migration failed", exc_info=True)
+                conn.commit()
+                _INITIALIZED_PATHS.add(key)
     return conn
 
 
@@ -87,18 +134,26 @@ def create_task(
     acceptance: list[str] | None = None,
     route: str = "work",
     task_id: str | None = None,
+    project_id: str | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
     at = _now(now)
     tid = task_id or f"task-{session_id or 'default'}-{at}"
     acc = json.dumps(list(acceptance or []), ensure_ascii=False)
+    clean_project = (
+        str(project_id).strip()
+        if project_id is not None
+        else str(_resolve_active_project_id(session_id) or "")
+    )
     conn = _connect(workspace)
     try:
         conn.execute(
             "INSERT OR REPLACE INTO tasks "
-            "(id, session_id, route, title, goal, acceptance, status, next_step, created_at, updated_at, closed_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,NULL)",
-            (tid, session_id or "default", route, title[:200], goal[:1000], acc, "active", "", at, at),
+            "(id, session_id, project_id, route, title, goal, acceptance, status, next_step, "
+            "created_at, updated_at, closed_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (tid, session_id or "default", clean_project, route, title[:200], goal[:1000],
+             acc, "active", "", at, at),
         )
         conn.commit()
     finally:
@@ -114,14 +169,32 @@ def get_task(workspace: Path, task_id: str) -> dict[str, Any] | None:
         conn.close()
 
 
-def get_active_task(workspace: Path, session_id: str) -> dict[str, Any] | None:
+def get_active_task(
+    workspace: Path,
+    session_id: str,
+    *,
+    project_id: str | None = None,
+) -> dict[str, Any] | None:
+    clean_project = (
+        str(project_id).strip()
+        if project_id is not None
+        else _resolve_active_project_id(session_id)
+    )
     conn = _connect(workspace)
     try:
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE session_id=? AND status IN ('active','blocked','paused') "
-            "ORDER BY updated_at DESC LIMIT 1",
-            (session_id or "default",),
-        ).fetchone()
+        if clean_project is not None:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE session_id=? AND project_id=? "
+                "AND status IN ('active','blocked','paused') "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (session_id or "default", clean_project),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE session_id=? AND status IN ('active','blocked','paused') "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (session_id or "default",),
+            ).fetchone()
         return _row_to_dict(row)
     finally:
         conn.close()
@@ -171,11 +244,17 @@ def upsert_task_for_turn(
     *,
     route: str,
     task_hint: str = "",
+    project_id: str | None = None,
     now: int | None = None,
 ) -> dict[str, Any]:
-    """每轮任务路由调用：有活跃任务则续用并记一条决策，否则新建。"""
+    """每轮任务路由调用：有同项目活跃任务则续用并记一条决策，否则新建。"""
     at = _now(now)
-    existing = get_active_task(workspace, session_id)
+    clean_project = (
+        str(project_id).strip()
+        if project_id is not None
+        else str(_resolve_active_project_id(session_id) or "")
+    )
+    existing = get_active_task(workspace, session_id, project_id=clean_project)
     if existing and existing.get("route") == route:
         update_task(workspace, existing["id"], now=at)
         add_decision(workspace, existing["id"], decision=str(text)[:200], reason="续接当前任务", now=at)
@@ -183,7 +262,7 @@ def upsert_task_for_turn(
     title = (task_hint or str(text)).strip()[:80]
     task = create_task(
         workspace, session_id, title=title, goal=task_hint or str(text)[:1000],
-        route=route, now=at,
+        route=route, project_id=clean_project, now=at,
     )
     if task.get("id"):
         add_decision(workspace, task["id"], decision=str(text)[:200], reason=f"route={route}", now=at)
@@ -332,13 +411,21 @@ def task_snapshot(workspace: Path, task_id: str) -> dict[str, Any] | None:
     return task
 
 
-def task_context(workspace: Path, session_id: str, *, max_chars: int = 1200) -> str:
+def task_context(
+    workspace: Path,
+    session_id: str,
+    *,
+    project_id: str | None = None,
+    max_chars: int = 1200,
+) -> str:
     """给提示词的精简任务状态摘要；无活跃任务返回空串。"""
-    task = get_active_task(workspace, session_id)
+    task = get_active_task(workspace, session_id, project_id=project_id)
     if task is None:
         return ""
     snap = task_snapshot(workspace, task["id"]) or task
     lines = [f"任务：{snap.get('title') or ''}"]
+    if snap.get("project_id"):
+        lines.append(f"项目：{snap['project_id']}")
     if snap.get("goal"):
         lines.append(f"目标：{snap['goal']}")
     acc = snap.get("acceptance") or []
@@ -364,16 +451,29 @@ def task_context(workspace: Path, session_id: str, *, max_chars: int = 1200) -> 
     return text[:max_chars]
 
 
-def search_tasks(workspace: Path, query: str, *, limit: int = 5) -> list[dict[str, Any]]:
+def search_tasks(
+    workspace: Path,
+    query: str,
+    *,
+    limit: int = 5,
+    project_id: str | None = None,
+) -> list[dict[str, Any]]:
     q = str(query or "").strip()
     if not q:
         return []
     conn = _connect(workspace)
     try:
-        rows = conn.execute(
-            "SELECT * FROM tasks WHERE title LIKE ? OR goal LIKE ? ORDER BY updated_at DESC LIMIT ?",
-            (f"%{q}%", f"%{q}%", max(1, limit)),
-        ).fetchall()
+        if project_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE (title LIKE ? OR goal LIKE ?) AND project_id=? "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (f"%{q}%", f"%{q}%", str(project_id).strip(), max(1, limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE title LIKE ? OR goal LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                (f"%{q}%", f"%{q}%", max(1, limit)),
+            ).fetchall()
         return [_row_to_dict(r) for r in rows if r is not None]
     finally:
         conn.close()
@@ -383,11 +483,21 @@ _STEP_TOOLS = {"write_file", "edit_file", "bash", "shell", "execute_cmd", "apply
 _VERIFY_TOOLS = {"bash", "shell", "execute_cmd", "terminal", "run_tests", "pytest"}
 
 
-def observe_harness_event(workspace: Path, session_id: str, event_type: str, payload: Any) -> None:
-    """把 harness 的关键事件自动写入当前活跃任务账本（失败不阻断主流程）。"""
+def observe_harness_event(
+    workspace: Path,
+    session_id: str,
+    event_type: str,
+    payload: Any,
+    *,
+    project_id: str | None = None,
+) -> None:
+    """把 harness 的关键事件自动写入当前项目活跃任务账本（失败不阻断主流程）。"""
     if workspace is None or not session_id:
         return
-    task = get_active_task(workspace, session_id)
+    try:
+        task = get_active_task(workspace, session_id, project_id=project_id)
+    except Exception:  # noqa: BLE001 - ledger failures must never break the event stream
+        return
     if task is None:
         return
     tid = task["id"]

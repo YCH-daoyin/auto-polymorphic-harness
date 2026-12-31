@@ -13,7 +13,6 @@ reimplemented here — every step delegates to the ``Director`` methods in
   storyboard → design execution graph → validate → delegate stamp);
 * keeping the bound canvas identity (graph id, session, project, references,
   canvas media settings) across the Director's graph rebuilds;
-* stage-progress reporting for the caller;
 * error translation (``DesignerLlmError`` → ``DirectorChainError`` with a
   user-presentable message).
 
@@ -31,6 +30,11 @@ import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# The cast/shot JSON grows with the story and is returned non-streamed, so the
+# budget must cover the whole completion; later Director steps are bounded only
+# by the 1200s client timeout in ``call_model_tool``.
+_SCRIPT_ANALYSIS_TIMEOUT_SEC = 600.0
 
 # Canvas identity the Director rebuilds would otherwise drop: each rebuild
 # starts from ``build_smart_video_graph``'s fresh metadata.
@@ -103,14 +107,12 @@ async def run_director_chain(
     graph: dict[str, Any],
     *,
     prompt: str,
-    on_stage: Any | None = None,
 ) -> dict[str, Any]:
     """Run the Director chain for the bound canvas; returns the composed graph.
 
     ``graph`` is the session's canvas (possibly empty, possibly carrying user
     references). The composed graph keeps its graph id, project, session and
-    references; the caller persists it. ``on_stage(kind, text[, tool])``
-    receives per-stage progress.
+    references; the caller persists it.
     """
     from jiuwenswarm.server.runtime.designer.media_intent import extract_media_intent
     from jiuwenswarm.server.runtime.designer.model_tools import DesignerLlmError
@@ -135,13 +137,6 @@ async def run_director_chain(
         image_reference_records,
     )
 
-    def _stage(kind: str, text: str, tool: str = "") -> None:
-        if callable(on_stage):
-            try:
-                on_stage(kind, text, tool) if tool else on_stage(kind, text)
-            except Exception:  # noqa: BLE001 — progress is best-effort
-                logger.debug("graph authoring stage emit failed", exc_info=True)
-
     refs = graph_user_references(graph)
     prompt = str(prompt or "").strip() or ("根据参考素材创作" if refs else "")
     if not prompt:
@@ -157,24 +152,17 @@ async def run_director_chain(
     }
     image_refs = image_reference_records(refs)
     try:
-        _stage("thinking", "Director · Reading video format")
         intent = await extract_media_intent(prompt)
         video, image = _media_settings_for(graph, intent)
-        _stage("thinking", "Director · Extracting cast and scenes (LLM)")
         analysis = await analyze_creative_brief(
             analysis_prompt_with_references(prompt, refs),
-            timeout_sec=120.0,
+            timeout_sec=_SCRIPT_ANALYSIS_TIMEOUT_SEC,
             reference_images=[str(item.get("path") or "") for item in image_refs],
             film_duration_sec=intent.film_duration_sec,
         )
         if not isinstance(analysis, dict) or str(analysis.get("source") or "") != "llm":
             raise DirectorChainError("模型未返回可用的角色/镜头分析")
-        _stage(
-            "stage",
-            f"Director · LLM cast locked ({len(analysis.get('characters') or [])} characters)",
-        )
         if image_refs:
-            _stage("thinking", "Supervisor · Reading reference images")
             reads = await classify_reference_images(prompt, image_refs, analysis)
             if not reads:
                 raise DirectorChainError("参考图无法判定用途，请重试")
@@ -183,7 +171,6 @@ async def run_director_chain(
             except ReferenceIntentError as exc:
                 raise DirectorChainError(str(exc)) from exc
 
-        _stage("tool_call", "Director · Materializing graph", "build_smart_video_graph")
         composed = apply_runtime_delegate(
             build_smart_video_graph(project_id=project_id, prompt=prompt, analysis=analysis)
         )
@@ -207,21 +194,11 @@ async def run_director_chain(
         )
 
         director = Director()
-        _stage("thinking", "Director · Authoring brief (LLM)")
         await director.author_creative_brief(composed)
-        _stage("thinking", "Director · Reviewing / approving brief")
         await director.review_brief(composed)
-        _stage("thinking", "Director · Designing storyboard (LLM)")
         await director.author_storyboard(composed)
-        _stage("thinking", "Director · Reviewing / approving storyboard")
         await director.review_storyboard(composed)
-        _stage(
-            "tool_call",
-            "Director · Designing execution graph (LLM)",
-            "design_execution_graph",
-        )
         await director.design_execution_graph(composed)
-        _stage("thinking", "Director · Validating / approving graph + locks")
         await director.validate_plan(composed)
         composed = apply_runtime_delegate(composed)
         _restore_identity(
@@ -243,17 +220,6 @@ async def run_director_chain(
         logger.exception("graph authoring chain failed")
         raise DirectorChainError(f"建图链失败: {exc}") from exc
 
-    cast_n = sum(
-        1
-        for n in (composed.get("nodes") or [])
-        if str(n.get("id") or "").startswith("n_character")
-    )
-    clip_n = sum(
-        1
-        for n in (composed.get("nodes") or [])
-        if str(n.get("id") or "").startswith("n_clip")
-    )
-    _stage("stage", f"Director · Approved — {cast_n} character specs, {clip_n} clips")
     return composed
 
 

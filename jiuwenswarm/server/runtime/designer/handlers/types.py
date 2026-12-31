@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 from pathlib import Path
 
 from dataclasses import dataclass
@@ -34,8 +36,22 @@ class NodeExecutionContext:
     media_dir: "Path | None" = None
 
 
+def thread_snapshot(ctx: NodeExecutionContext) -> NodeExecutionContext:
+    """Private copy of ``ctx`` for a worker thread: the loop keeps mutating the live records."""
+    return dataclasses.replace(
+        ctx,
+        graph=copy.deepcopy(ctx.graph),
+        run=copy.deepcopy(ctx.run),
+        emit_activity=None,
+        on_prompt_artifact=None,
+    )
+
+
 @dataclass(frozen=True)
 class NodeResult:
     output_ref: AssetRef | None = None
     output_refs: list[AssetRef] | None = None
     message: str = ""
+    # Non-fatal fallback the canvas must surface (e.g. the BGM backend failed
+    # and a silent track stood in). Empty means the result carries no caveat.
+    warning: str = ""

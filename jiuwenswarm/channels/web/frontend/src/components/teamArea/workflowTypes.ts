@@ -21,6 +21,28 @@ export type WorkflowStatus =
 
 export type WorkflowNodeType = 'agent' | 'agent_session' | 'agent_session_fork' | 'human' | 'human_session';
 
+/** Empty work reaches 100% only when explicitly completed. */
+export function workflowAgentProgressPercent(
+  completed: number,
+  total: number,
+  status?: WorkflowStatus,
+  _runStatus?: WorkflowStatus,
+): number {
+  if (total > 0) return Math.round((completed / total) * 100);
+  return status === 'completed' ? 100 : 0;
+}
+
+/** Avoid displaying an empty denominator while keeping its terminal progress visible. */
+export function workflowAgentProgressLabel(
+  completed: number,
+  total: number,
+  status?: WorkflowStatus,
+  runStatus?: WorkflowStatus,
+): string {
+  const percent = workflowAgentProgressPercent(completed, total, status, runStatus);
+  return total > 0 ? `${completed}/${total} (${percent}%)` : `${percent}%`;
+}
+
 export interface WorkflowAgentActivity {
   timestamp: string;
   type: 'tool_call' | 'tool_result';
@@ -208,6 +230,8 @@ export interface WorkflowRun {
   budget_exhausted_scope?: 'session' | 'workflow' | null;
   /** 'relaunch' = script-edit re-run (replace the phase tree); 'resume' = normal pause→resume. */
   relaunch_kind?: 'relaunch' | 'resume' | null;
+  /** Member name currently hosting the run (leader included); null/absent = no team context (no badge). */
+  executor?: string | null;
   /** Absent on list summaries from ``action=list``. */
   phases?: WorkflowPhase[];
   detail_pending?: boolean;
@@ -215,6 +239,11 @@ export interface WorkflowRun {
   has_more?: boolean;
   /** 冷启动恢复的 run（无进程内 controller 句柄）；true 时控制按钮应置灰。 */
   recovered?: boolean;
+}
+
+/** Return the phase's authoritative status without promoting unreached planned phases. */
+export function workflowPhaseDisplayStatus(phase: WorkflowPhase, _runStatus?: WorkflowStatus): WorkflowStatus {
+  return phase.status;
 }
 
 const SPLITTABLE_AGENT_FIELDS = [
@@ -375,6 +404,18 @@ export function workflowAgentIdentity(
 /** Label the tree / task cards show for a node: always the call label, same as the mirrored roster. */
 export function workflowAgentDisplayName(agent: Pick<WorkflowAgent, 'name' | 'display_name'>): string {
   return agent.name;
+}
+
+/**
+ * The node's hover full name: ``wf_<runid>:<agent id>`` — the engine's
+ * resume-stable per-node id (a call key such as ``[["par", 0, 0], ["call", 0]]``
+ * on one-shot operators), the only sound way to tell same-label nodes apart.
+ */
+export function workflowAgentFullName(
+  agent: Pick<WorkflowAgent, 'id'>,
+  runId?: string | null,
+): string {
+  return runId ? `${runId}:${agent.id}` : agent.id;
 }
 
 /** String the avatar illustration is hashed from — the call label, same as the mirrored member list. */
@@ -628,11 +669,11 @@ export function childPhasesOf(workflow: WorkflowRun, parent: WorkflowPhase): Wor
  * 同名 worker 去重（循环迭代复用同一 worker，栈上每个 worker 只出现一次）；
  * phase agents 尚未懒加载（detail_pending）时返回 []，调用方回落旧渲染。
  */
-/** 镜像 phase 任务对应的 run phase；不是镜像任务或 run 未加载时为 null。 */
+/** 镜像 phase 任务对应的 run 与 phase；不是镜像任务或 run 未加载时为 null。 */
 export function workflowPhaseForTask(
   task: Pick<TeamTask, 'task_id' | 'workflow_run_id'>,
   runs: WorkflowRun[],
-): { runId: string; phase: WorkflowPhase } | null {
+): { runId: string; run: WorkflowRun; phase: WorkflowPhase } | null {
   const runId = task.workflow_run_id;
   if (!runId || !task.task_id) return null;
   const run = runs.find((candidate) => candidate.id === runId);
@@ -640,7 +681,7 @@ export function workflowPhaseForTask(
   const prefix = `${runId}:`;
   if (!task.task_id.startsWith(prefix)) return null;
   const phase = (run.phases ?? []).find((candidate) => candidate.id === task.task_id.slice(prefix.length));
-  return phase ? { runId, phase } : null;
+  return phase ? { runId, run, phase } : null;
 }
 
 export function workflowPhaseWorkers(task: TeamTask, runs: WorkflowRun[]): WorkflowAgent[] {
@@ -862,6 +903,65 @@ export function findWorkflowAgent(
     if (agent) return { workflow, phase, agent };
   }
   return null;
+}
+
+export async function resolveWaitingAgentQuestion(
+  agent: WorkflowAgent,
+  findCurrent: () => ReturnType<typeof findWorkflowAgent>,
+  loadDetail: (phaseId: string) => Promise<unknown>,
+): Promise<string | undefined> {
+  const current = findCurrent();
+  const question = current?.agent.human_prompt?.trim() || agent.human_prompt?.trim();
+  if (question || current?.agent.detail_pending !== true) return question;
+  await loadDetail(current.phase.id).catch(() => undefined);
+  return findCurrent()?.agent.human_prompt?.trim();
+}
+
+/**
+ * Whether a run reached a terminal state (completed / failed / stopped).
+ * Terminal runs emit no further progress events; the exception is a script
+ * relaunch, which reuses the same run_id and flips it back to running.
+ */
+export function isWorkflowRunEnded(status: WorkflowStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'stopped';
+}
+
+/**
+ * Split runs into active (still progressing) and ended, preserving the
+ * incoming order inside each section. The store keeps runs newest-first;
+ * the tree view pins the active section on top and folds the ended one
+ * below a divider so finished runs stop burying live ones.
+ */
+export function partitionWorkflowRunsByLiveness(
+  runs: WorkflowRun[],
+): { active: WorkflowRun[]; ended: WorkflowRun[] } {
+  const active: WorkflowRun[] = [];
+  const ended: WorkflowRun[] = [];
+  for (const run of runs) {
+    (isWorkflowRunEnded(run.status) ? ended : active).push(run);
+  }
+  return { active, ended };
+}
+
+/**
+ * Order runs for the tree view: active section first, a 'divider' marker, then
+ * the ended section (marker only when both sections are non-empty). The marker
+ * exists so the caller can render the boundary inside ONE keyed list — React
+ * preserves component state only among siblings of the same list, so mapping
+ * the two sections as separate arrays would remount every run crossing the
+ * boundary and drop its toast / modal / phase-tree state.
+ */
+export function orderRunsForTreeView(runs: WorkflowRun[]): {
+  items: Array<WorkflowRun | 'divider'>;
+  activeCount: number;
+  endedCount: number;
+} {
+  const { active, ended } = partitionWorkflowRunsByLiveness(runs);
+  const items: Array<WorkflowRun | 'divider'> =
+    active.length > 0 && ended.length > 0
+      ? [...active, 'divider', ...ended]
+      : [...active, ...ended];
+  return { items, activeCount: active.length, endedCount: ended.length };
 }
 
 // ── 循环检测工具 ──────────────────────────────────────────

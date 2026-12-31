@@ -8,19 +8,18 @@ from typing import get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from agent_gateway.channel_manager.tui.tui_connect import (
+    CLI_FORWARD_NO_LOCAL_HANDLER_METHODS,
+    CLI_FORWARD_REQ_METHODS,
+)
+from agent_gateway.channel_manager.web import app_web_handlers
 
 from jiuwenswarm.common.schema.agent import AgentRequest, AgentResponse
 from jiuwenswarm.common.schema.chat_send import ChatSendParams
 from jiuwenswarm.common.schema.message import ReqMethod
-from gateway.channel_manager.tui.tui_connect import (
-    CLI_FORWARD_NO_LOCAL_HANDLER_METHODS,
-    CLI_FORWARD_REQ_METHODS,
-)
-from gateway.channel_manager.web import app_web_handlers
 from jiuwenswarm.runtime import AgentRuntime
 from jiuwenswarm.server.agent_ws_server import AgentWebSocketServer
 from jiuwenswarm.server.runtime import extension_package_manager as catalog
-
 from tests.unit_tests.server.extensions.conftest import (
     AGENT_TEMPLATES,
     PLUGIN_PACKAGES,
@@ -144,7 +143,7 @@ class TestChatSendParamsAndMcpUnion:
         assert iface.compute_chat_send_mcp_needed({"query": "hi", "mcp": ["x"]}) == ["x"]
         assert iface.compute_chat_send_mcp_needed({"query": "hi"}) == []
 
-    def test_restore_chat_equipment_params_from_session_metadata(
+    async def test_restore_chat_equipment_params_from_session_metadata(
         self, extension_workspace
     ) -> None:
         from jiuwenswarm.server.runtime.session import session_metadata
@@ -158,7 +157,7 @@ class TestChatSendParamsAndMcpUnion:
         )
         params = {"query": "continue"}
 
-        iface.restore_chat_send_equipment_params("saved-session", params)
+        await iface.restore_chat_send_equipment_params("saved-session", params)
 
         assert params == {
             "query": "continue",
@@ -314,6 +313,7 @@ class TestChatSendMountAndGates:
             "agent_template_name": "alpha",
             "plugin_names": ["beta"],
             "mcp": ["filesystem"],
+            "preset_mcp_applied": [],
         }
 
     async def test_hub_asset_uuids_are_copied_as_runtime_package_ids_before_gates(
@@ -492,6 +492,13 @@ class TestChatSendMountAndGates:
         adapter._instance.unload_extension.assert_not_called()
 
 
+@pytest.mark.parametrize("method", [ReqMethod.SESSION_EQUIPMENT_DEFAULTS_GET, ReqMethod.SESSION_EQUIPMENT_DEFAULTS_SET])
+def test_equipment_defaults_skip_session_setup(method: ReqMethod) -> None:
+    request = AgentRequest(request_id="r", channel_id="web", session_id="sess_gateway", req_method=method)
+    assert AgentWebSocketServer._is_stateless_method_request(request) is True
+    assert AgentRuntime._is_stateless_method_request(request) is True
+
+
 class TestPackageCatalogReqMethodRouting:
     """Catalog RPCs are stateless; install pending payload; uninstall unloads first."""
 
@@ -595,7 +602,13 @@ class TestPackageCatalogReqMethodRouting:
         )
 
         assert response.ok is True
-        assert response.payload == {envelope: expected}
+        if envelope == "packages":
+            # Plugin list carries the paged catalogue envelope; both aliases mirror the cards.
+            assert response.payload["items"] == expected
+            assert response.payload["packages"] == expected
+            assert response.payload["total"] == 1
+        else:
+            assert response.payload == {envelope: expected}
         wrapper.assert_awaited_once_with({"filter": "builtin+hub"})
 
     @pytest.mark.parametrize(
@@ -879,6 +892,21 @@ class TestPackageCatalogReqMethodRouting:
         assert response.ok is True
         assert calls == [(AGENT_TEMPLATES, "sales-expert")]
 
+
+@pytest.mark.asyncio
+async def test_group_install_reports_pending_connectors(monkeypatch):
+    iface = _iface()
+    pending = catalog.AgentGroupConnectorsPending(["crm", "mail"])
+    monkeypatch.setattr(catalog, "install_agent_group_with_hub", AsyncMock(side_effect=pending))
+    request = _req({"id": "group-a"}, method=ReqMethod.AGENT_GROUPS_INSTALL)
+    response = await iface.JiuWenSwarm().execute_message(request)
+    assert response.ok is False
+    assert response.payload["code"] == "AGENT_GROUP_CONNECTORS_PENDING"
+    assert response.payload["pending_connectors"] == ["crm", "mail"]
+    assert response.payload["detail_key"] == "agentManagement.group.states.connectorsPending"
+    assert response.payload["detail_params"] == {"connectors": "crm, mail"}
+
+
 @pytest.mark.asyncio
 async def test_missing_hub_expert_invalidates_catalog_and_returns_code(monkeypatch):
     from jiuwenswarm.server.runtime.marketplace.hub_client import HubNotFoundError
@@ -894,16 +922,28 @@ async def test_missing_hub_expert_invalidates_catalog_and_returns_code(monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", [ReqMethod.PLUGIN_PACKAGES_INSTALL, ReqMethod.AGENT_TEMPLATES_INSTALL])
-async def test_equipment_install_has_total_timeout(monkeypatch, method):
+@pytest.mark.parametrize(
+    ("method", "expected_timeout"),
+    [
+        (ReqMethod.PLUGIN_PACKAGES_INSTALL, 120),
+        (ReqMethod.AGENT_TEMPLATES_INSTALL, 120),
+        (ReqMethod.AGENT_GROUPS_INSTALL, 220),
+    ],
+)
+async def test_equipment_install_has_total_timeout(monkeypatch, method, expected_timeout):
     iface = _iface()
+    owner = iface.JiuWenSwarm.__new__(iface.JiuWenSwarm)
+    if method == ReqMethod.AGENT_GROUPS_INSTALL:
+        monkeypatch.setattr(iface.package_manager, "install_agent_group_with_hub", AsyncMock())
+
     async def expired(operation, *, timeout):
-        assert timeout == 120
         operation.close()
+        assert timeout == expected_timeout
         raise TimeoutError()
+
     monkeypatch.setattr(iface.asyncio, "wait_for", expired)
     response = await iface.JiuWenSwarm._handle_package_catalog_request(
-        None, _req({"id": "slow-hub-asset"}, method=method)
+        owner, _req({"id": "slow-hub-asset"}, method=method)
     )
     assert response.ok is False
     assert response.payload["error"] == "安装超时，请稍后重试"

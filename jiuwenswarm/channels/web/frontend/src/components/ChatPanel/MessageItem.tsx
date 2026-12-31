@@ -1,3 +1,6 @@
+import { MessageDeliveryInfo } from '../teamArea/MessageDeliveryInfo';
+import { gatewayFetch } from '../../services/gatewayFetch';
+import { GatewayImage, GatewayVideo, needsGatewayResource, downloadGatewayResource } from '../../features/webui/client/GatewayResources';
 /**
  * MessageItem 组件
  *
@@ -19,7 +22,13 @@ import {
   Volume2,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { contextCompressionRunningText } from '../../utils/contextCompression';
+import {
+  contextCompressionElapsedText,
+  contextCompressionInterruptedText,
+  contextCompressionRunningText,
+  contextCompressionTerminalText,
+} from '../../utils/contextCompression';
+import { useContextCompressionElapsed } from '../../hooks/useCompressionElapsed';
 import {
   Message,
   FileDownloadItem,
@@ -28,6 +37,7 @@ import {
   WebError,
 } from '../../types';
 import { StreamingContent } from './StreamingContent';
+import { CollapsibleMessage } from './CollapsibleMessage';
 import { FileDownloadMediaPreviewContext } from './FileDownloadMediaPreviewContext';
 import { useAdaptiveTooltip } from '../../hooks/useAdaptiveTooltip';
 import { ToolCallDisplay } from './ToolCallDisplay';
@@ -39,21 +49,23 @@ import { isQaSummaryContent } from '../InteractionSlot/qaSummary';
 import { GoalCompletedCard } from '../GoalBar/GoalCompletedCard';
 import { isGoalCompletedContent } from '../GoalBar/goalCompletedMessage';
 import { a2uiContentToText } from '../../features/a2ui/a2uiContent';
-import { fetchTtsAudio, formatTimestamp, onTtsStop, sanitizeTtsText } from '../../utils';
+import { formatTimestamp, onTtsStop, sanitizeTtsText, speakTextStreaming, stopGlobalAudio } from '../../utils';
+import { notifySpeechAudio } from '../../utils/tts';
 import { COMPANION_UI_PROFILE } from '../../config/companionUiProfile';
+import { toast } from '../ui';
 import { useSpeechSynthesis } from '../../hooks';
 import clsx from 'clsx';
-import { toast } from '../ui';
 import { MarkdownRenderer } from '../../components/MarkdownRenderer';
 import { isTeamP2PMessageToUser, parseTeamEventMessage } from './teamEventUtils';
 import { memberNameFromMessageId } from '../../features/teamLeaderMessages';
-import { TeamMemberAvatar } from '../TeamMemberAvatar';
+import { MENTION_ESCAPE } from '../teamArea/memberConversation';
+import { TeamLeaderAvatar, TeamMemberAvatar, TimelineAvatar } from '../TeamMemberAvatar';
 import { isTeamLeaderMember } from '../../utils/teamMemberAvatar';
 import { AgentAvatar } from '../AgentAvatar';
-import { ProactiveRecommendationCard } from './ProactiveRecommendationCard';
 import { fileArtifactId } from '../ArtifactsPanel';
 import { openArtifactPanel } from '../../features/teamPanelState';
 import { openSingleAgentPanel } from '../../features/singleAgentPanelState';
+import { WebUIHost } from '../../features/webui';
 import { openFileInDesktopBrowser } from '../../features/desktopBrowserFile';
 import { executeDesktopSave, type DesktopSaveApiResult } from '../../utils/desktopSave';
 import { FileIcon } from '../FileIcon';
@@ -62,7 +74,9 @@ import { fileDownloadHead, prepareFileDownload } from '../../services/fileDownlo
 import { useAgentCatalogStore } from '../../stores/agentCatalogStore';
 import skillPackageIcon from '../../assets/skill.svg';
 import { webRequest } from '../../services/webClient';
-import { useChatStore } from '../../stores/chatStore';
+import { conversationKey, parseConversationKey, useChatStore } from '../../stores/chatStore';
+import { useTeamSelectorStore } from '../../stores/teamSelectorStore';
+import { resolveOrganizationTeamIdentity, resolveOrganizationTeamLabel } from '../../features/teamOrganization/teamIdentity';
 import {
   findReferencedAssets,
   normalizePath,
@@ -81,6 +95,7 @@ import {
   resolveTeamLeaderDisplayName,
   type TeamLeaderIdentity,
 } from '../../features/teamLeaderIdentity';
+import { resolveTeamGroupDisplayName } from '../../features/teamGroupIdentity';
 
 const CHAT_FILE_CATEGORY_LABEL_KEY: Record<ChatFileCategory, string> = {
   skill: 'chatUi.fileTypeSkill',
@@ -134,12 +149,13 @@ function CompactCommandDivider({ output }: { output: string }) {
 }
 
 export function TeamMemberMessageFrame({
-  member,
+  member: actor,
   showAvatar = true,
   children,
   contentClassName,
   teamLeaderIdentity,
   teamGroupIdentity,
+  sourceTeamId,
 }: {
   member?: string;
   showAvatar?: boolean;
@@ -147,9 +163,16 @@ export function TeamMemberMessageFrame({
   contentClassName?: string;
   teamLeaderIdentity?: TeamLeaderIdentity | null;
   teamGroupIdentity?: AgentGroupIdentity | null;
+  sourceTeamId?: string;
 }) {
   const { i18n } = useTranslation();
-  const activeSessionId = useOrganizationConversationKey(useChatStore((s) => s.activeSessionId));
+  const timeline = useContext(TimelineAvatar);
+  const sessionId = useChatStore((s) => (timeline ? null : s.activeSessionId));
+  const member = actor ?? 'team_leader';
+  const selectedConversation = useOrganizationConversationKey(sessionId);
+  const owner = timeline?.conversationId ?? selectedConversation;
+  const activeSessionId =
+    sourceTeamId && owner ? conversationKey(parseConversationKey(owner).sessionId, sourceTeamId) : owner;
   const teamMembers = useSessionStore((s) => s.runtimes[activeSessionId ?? '']?.teamMembers);
   // 头像旁的成员名：leader 使用显式 session identity，否则固定 Jiuwen；其他成员
   // 使用名册 display name，查不到退回 member_id。
@@ -158,7 +181,7 @@ export function TeamMemberMessageFrame({
     const id = member?.trim() ?? '';
     if (!id) return '';
     if (isTeamLeaderMember(id)) {
-      return teamGroupIdentity?.displayName?.trim()
+      return resolveTeamGroupDisplayName(teamGroupIdentity, i18n.language)
         || resolveTeamLeaderDisplayName(teamLeaderIdentity, i18n.language)
         || COMPANION_UI_PROFILE.assistantName;
     }
@@ -170,7 +193,7 @@ export function TeamMemberMessageFrame({
     ? teamGroupIdentity
       ? {
           agentTemplateId: teamGroupIdentity.id,
-          displayName: teamGroupIdentity.displayName,
+          displayName: resolveTeamGroupDisplayName(teamGroupIdentity, i18n.language),
           ...(teamGroupIdentity.avatarUrl ? { avatar: teamGroupIdentity.avatarUrl } : {}),
         }
       : teamLeaderIdentity ?? undefined
@@ -181,10 +204,17 @@ export function TeamMemberMessageFrame({
       {/* 与单 agent 的 assistant-row 一致：无头像时整列不渲染，正文直接对齐最左边。 */}
       {showAvatar ? (
         <div className="team-member-message__header" data-testid="chat-panel-team-member-message-header">
-          {actorIdentity ? (
-            <AgentAvatar identityOverride={actorIdentity} alt="" />
+          {actor === undefined ? (
+            <TeamLeaderAvatar
+              conversationId={activeSessionId}
+              originalFace={actorIdentity && <AgentAvatar identityOverride={actorIdentity} alt="" />}
+            />
           ) : (
-            <TeamMemberAvatar member={member} />
+            <TeamMemberAvatar
+              member={member}
+              conversationId={activeSessionId}
+              originalFace={actorIdentity && <AgentAvatar identityOverride={actorIdentity} alt="" />}
+            />
           )}
           {memberName ? <span className="chat-avatar-name">{memberName}</span> : null}
         </div>
@@ -197,8 +227,9 @@ export function TeamMemberMessageFrame({
 }
 
 function TeamLeaderPlainTextMessage({
-  member = 'team_leader',
+  member,
   content,
+  renderTextActions,
   messageId,
   timestamp,
   isStreaming = false,
@@ -208,9 +239,12 @@ function TeamLeaderPlainTextMessage({
   disableA2UIInteraction = false,
   teamLeaderIdentity,
   teamGroupIdentity,
+  sourceTeamId,
+  recipient,
 }: {
   member?: string;
   content: string;
+  renderTextActions: (text: string) => ReactNode;
   messageId: string;
   timestamp: string;
   isStreaming?: boolean;
@@ -220,14 +254,24 @@ function TeamLeaderPlainTextMessage({
   disableA2UIInteraction?: boolean;
   teamLeaderIdentity?: TeamLeaderIdentity | null;
   teamGroupIdentity?: AgentGroupIdentity | null;
+  sourceTeamId?: string;
+  recipient?: string;
 }) {
+  const { t } = useTranslation();
   return (
     <TeamMemberMessageFrame
       member={member}
       showAvatar={showAvatar}
       teamLeaderIdentity={teamLeaderIdentity}
       teamGroupIdentity={teamGroupIdentity}
+      sourceTeamId={sourceTeamId}
     >
+      {recipient && (
+        <div className="mb-1 text-xs text-text-muted"
+          data-testid="chat-panel-human-delivery-recipient" data-variant={recipient}>
+          {t('team.process.sentTo', { member: recipient })}
+        </div>
+      )}
       {fileItems && fileItems.length > 0 && (
         <FileDownloadList
           files={fileItems}
@@ -252,6 +296,7 @@ function TeamLeaderPlainTextMessage({
           className="flex items-center gap-1 text-sm mt-2 text-text-meta justify-start"
         >
           <span data-testid="chat-panel-message-timestamp">{formatTimestamp(timestamp)}</span>
+          {renderTextActions(content)}
         </div>
       )}
     </TeamMemberMessageFrame>
@@ -268,12 +313,17 @@ export function ContextCompressionLines({
   showSummary?: boolean;
 }) {
   const { t } = useTranslation();
+  const runningElapsedSeconds = useContextCompressionElapsed(runtime);
   const showRuntime = Boolean(runtime?.summary);
   const finalSummary = !runtime && showSummary && summary && summary.count > 0 ? summary : null;
   if (!showRuntime && !finalSummary) return null;
 
   const isRunning = runtime?.status === 'running';
   const isFailed = runtime?.status === 'failed';
+  // 用户暂停/取消的压缩：SDK 发 cancelled/paused（reason=user_cancel/user_pause），
+  // 按中断呈现中性文案，不进 failed 红色态。
+  const interruptedText = contextCompressionInterruptedText(t, runtime?.status);
+  const terminalText = contextCompressionTerminalText(t, runtime?.status, runtime?.reason);
   const summaryItems = (finalSummary?.summaries ?? []).filter(Boolean);
   const detailText = summaryItems
     .map((item, index) => `${index + 1}. ${item}`)
@@ -288,13 +338,21 @@ export function ContextCompressionLines({
             isFailed ? 'text-danger' : 'text-text-muted'
           )}
           data-testid="chat-panel-context-compression-runtime"
-          data-variant={isRunning ? 'running' : isFailed ? 'failed' : 'done'}
+          data-variant={isRunning ? 'running' : isFailed ? 'failed' : interruptedText ? 'cancelled' : 'done'}
         >
           <span className={clsx(isRunning && 'context-compression-running-text')}>
             {isRunning
               ? contextCompressionRunningText(t, runtime?.processor, runtime?.summary ?? '')
-              : runtime?.summary}
+              : terminalText ?? runtime?.summary}
           </span>
+          {isRunning && runningElapsedSeconds !== undefined && (
+            <span
+              className="context-compression-elapsed"
+              data-testid="chat-panel-context-compression-elapsed"
+            >
+              {contextCompressionElapsedText(t, runningElapsedSeconds)}
+            </span>
+          )}
         </div>
       )}
       {finalSummary && (
@@ -313,8 +371,87 @@ export function ContextCompressionLines({
   );
 }
 
-/** 解析 content 里的 {{skill:名称}} 标记，返回 chip 与文字交织的节点数组 */
-function renderRichContent(content: string): ReactNode[] {
+/** @成员 提及匹配器：名册成员按 显示名 与 member_id 双轨匹配（输入框 @ 候选的
+ * label 就是 name || member_id），名字长的优先，避免「架构师」吃掉「系统架构师」。 */
+interface TeamMentionMatcher {
+  regex: RegExp;
+  labelToMemberId: Map<string, string>;
+}
+
+interface MentionRosterMember {
+  member_id?: string | null;
+  name?: string | null;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildTeamMentionMatcher(
+  teamMembers: MentionRosterMember[] | undefined | null,
+): TeamMentionMatcher | null {
+  if (!teamMembers?.length) return null;
+  const labelToMemberId = new Map<string, string>();
+  const labels: string[] = [];
+  for (const member of teamMembers) {
+    const memberId = member.member_id?.trim();
+    if (!memberId || memberId === 'user') continue;
+    const memberLabels = [member.name?.trim() ?? '', memberId].filter(Boolean);
+    for (const label of memberLabels) {
+      if (!labelToMemberId.has(label)) {
+        labelToMemberId.set(label, memberId);
+        labels.push(label);
+      }
+    }
+  }
+  if (!labels.length) return null;
+  labels.sort((a, b) => b.length - a.length);
+  const alternation = labels.map(escapeRegExp).join('|');
+  // 成员输入栏转义过的 @（前缀 U+2060）只是正文文字，不算点名。
+  return { regex: new RegExp(`(?<!${MENTION_ESCAPE})@(${alternation})`, 'g'), labelToMemberId };
+}
+
+/** 把纯文本段里的 @成员 渲染成提及 chip；没有匹配器时原样返回文本。 */
+function renderMentionChips(
+  text: string,
+  matcher: TeamMentionMatcher | null | undefined,
+  keyBase: string,
+): ReactNode[] {
+  if (!text) return [];
+  if (!matcher) return [text];
+  const parts: ReactNode[] = [];
+  matcher.regex.lastIndex = 0;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let seq = 0;
+  while ((match = matcher.regex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+    const label = match[1];
+    parts.push(
+      <span
+        key={`${keyBase}-${seq++}`}
+        className="chat-message-mention-chip"
+        data-testid="chat-panel-message-mention-chip"
+        data-variant={label}
+      >
+        <span className="chat-message-mention-chip__label">@{label}</span>
+      </span>
+    );
+    lastIndex = matcher.regex.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+  return parts;
+}
+
+/** 解析 content 里的 {{skill:名称}} 与 @成员 标记，返回 chip 与文字交织的节点数组 */
+function renderRichContent(
+  content: string,
+  mentionMatcher?: TeamMentionMatcher | null,
+): ReactNode[] {
   const parts: ReactNode[] = [];
   const regex = /\{\{skill:([^}]+)\}\}/g;
   let lastIndex = 0;
@@ -322,7 +459,9 @@ function renderRichContent(content: string): ReactNode[] {
   let key = 0;
   while ((match = regex.exec(content)) !== null) {
     if (match.index > lastIndex) {
-      parts.push(content.slice(lastIndex, match.index));
+      parts.push(
+        ...renderMentionChips(content.slice(lastIndex, match.index), mentionMatcher, `mention-${key}`),
+      );
     }
     parts.push(
       <span
@@ -338,9 +477,112 @@ function renderRichContent(content: string): ReactNode[] {
     lastIndex = regex.lastIndex;
   }
   if (lastIndex < content.length) {
-    parts.push(content.slice(lastIndex));
+    parts.push(...renderMentionChips(content.slice(lastIndex), mentionMatcher, `mention-${key}`));
   }
   return parts;
+}
+
+/** 提取 content 里被 @ 的成员 member_id（按首次出现顺序去重）。 */
+function extractMentionedMembers(content: string, matcher: TeamMentionMatcher | null): string[] {
+  if (!matcher) return [];
+  const memberIds: string[] = [];
+  const seen = new Set<string>();
+  matcher.regex.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = matcher.regex.exec(content)) !== null) {
+    const memberId = matcher.labelToMemberId.get(match[1]);
+    if (memberId && !seen.has(memberId)) {
+      seen.add(memberId);
+      memberIds.push(memberId);
+    }
+  }
+  return memberIds;
+}
+
+/** 取消息的发言成员 id：team-leader / team-member 气泡取自消息 id，team.event 取自 payload。 */
+function messageActorMemberId(message: Message): string {
+  const id = message.id ?? '';
+  if (id.startsWith('team-leader-')) return 'team_leader';
+  const memberName = memberNameFromMessageId(id);
+  if (memberName) return memberName;
+  const event = parseTeamEventMessage(message);
+  return event?.fromMember || '';
+}
+
+/**
+ * @成员「已接收待回复」占位气泡：用户消息被服务端确认（runtime.accepted 清掉
+ * isAcceptedPending）后，给被 @ 且尚未发声的成员挂一枚弹动三点的占位气泡；该成员的
+ * 第一条输出（team-member 气泡 / team.event）到达即消失。只挂在最后一条用户消息上，
+ * 新一轮发出后旧占位自然退场；会话不在处理中（历史恢复、本轮已结束）也不显示。
+ */
+function MentionReplyPending({ messageId, content }: { messageId: string; content: string }) {
+  const { t } = useTranslation();
+  // A detached history is not waiting for anyone; it never borrows the open conversation.
+  const timeline = useContext(TimelineAvatar);
+  const conversationId = useOrganizationConversationKey(useChatStore((s) => (timeline ? null : s.activeSessionId)));
+  const teamMembers = useSessionStore((s) => s.runtimes[conversationId ?? '']?.teamMembers);
+  const messages = useChatStore((s) => s.runtimes[conversationId ?? '']?.messages);
+  const isProcessing = useChatStore((s) => Boolean(s.runtimes[conversationId ?? '']?.isProcessing));
+
+  const matcher = useMemo(() => buildTeamMentionMatcher(teamMembers), [teamMembers]);
+  const pendingMembers = useMemo(() => {
+    if (!messages || !matcher || !isProcessing) return [];
+    let index = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].id === messageId) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 0) return [];
+    // 仅最后一条用户消息挂占位：新一轮发出后，上一轮的占位自然退场。
+    for (let i = messages.length - 1; i > index; i -= 1) {
+      if (messages[i].role === 'user') return [];
+    }
+    // 服务端确认（runtime.accepted 回填 isAcceptedPending）后才出现，乐观渲染阶段不弹。
+    if (messages[index].isAcceptedPending) return [];
+    const mentioned = extractMentionedMembers(content, matcher);
+    if (!mentioned.length) return [];
+    const replied = new Set<string>();
+    for (let i = index + 1; i < messages.length; i += 1) {
+      const actor = messageActorMemberId(messages[i]);
+      if (actor) replied.add(actor);
+    }
+    return mentioned.filter((memberId) => !replied.has(memberId));
+  }, [content, isProcessing, matcher, messageId, messages]);
+
+  if (!pendingMembers.length) return null;
+
+  return (
+    <div
+      className="mention-reply-pending animate-fade-in"
+      data-testid="chat-panel-mention-reply-pending"
+    >
+      {pendingMembers.map((memberId) => (
+        <div
+          key={memberId}
+          className="mention-reply-pending__item"
+          data-testid="chat-panel-mention-reply-pending-item"
+          data-variant={memberId}
+        >
+          <TeamMemberAvatar member={memberId} />
+          <div className="mention-reply-pending__stack">
+            <span className="chat-avatar-name">
+              {teamMembers?.find((item) => item.member_id === memberId)?.name?.trim() || memberId}
+            </span>
+            <span className="mention-reply-pending__bubble">
+              <span className="mention-reply-pending__dots" aria-hidden="true">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span className="mention-reply-pending__text">{t('chatUi.processing')}</span>
+            </span>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 export function getMessageActor(message: Message): string | null {
@@ -373,6 +615,7 @@ interface MessageItemProps {
   showAvatar?: boolean;
   disableA2UIInteraction?: boolean;
   hideMeta?: boolean;
+  disableCollapse?: boolean;
   enableAssistantAvatar?: boolean;
   /** Explicit session-frozen identity override for Team leader rendering. */
   teamLeaderIdentityOverride?: TeamLeaderIdentity | null;
@@ -387,6 +630,7 @@ export const MessageItem = memo(function MessageItem({
   showAvatar = true,
   disableA2UIInteraction = false,
   hideMeta = false,
+  disableCollapse = false,
   enableAssistantAvatar = false,
   teamLeaderIdentityOverride,
   teamGroupIdentityOverride,
@@ -411,6 +655,7 @@ export const MessageItem = memo(function MessageItem({
     commandName,
     commandInput,
     commandOutput,
+    isCompactTaskStatus,
     agentTemplateName,
     crossSession,
     associationSourceRefs,
@@ -419,10 +664,47 @@ export const MessageItem = memo(function MessageItem({
   } = message;
   const [hasAutoSpoken, setHasAutoSpoken] = useState(false);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
-  const [isServerTtsPlaying, setIsServerTtsPlaying] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isForking, setIsForking] = useState(false);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const { tooltip, handlers: tooltipHandlers } = useAdaptiveTooltip({ placement: 'top' });
+  const activeSessionId = useChatStore((state) => state.activeSessionId);
+  const timeline = useContext(TimelineAvatar);
+  const identitySessionId = timeline
+    ? parseConversationKey(timeline.conversationId).sessionId
+    : (activeSessionId ?? '');
+  const sourceTeam = useTeamSelectorStore((state) =>
+    state.runtimes[identitySessionId]?.teams.find((team) => team.team_id === message.sourceTeamId),
+  );
+  const sourceGroupSnapshot = useSessionStore((state) =>
+    message.sourceTeamId
+      ? state.runtimes[conversationKey(identitySessionId, message.sourceTeamId)]?.teamGroupIdentity
+      : null,
+  );
+  const sourceGroupIdentity = message.sourceTeamId
+    ? resolveOrganizationTeamIdentity(sourceTeam, [], sourceGroupSnapshot) : null;
+  const sourceTeamLabel = message.sourceTeamId
+    ? resolveOrganizationTeamLabel(sourceTeam, [], message.sourceTeamId) : '';
+  // 任务素材（@名称 引用）：素材存在后端，历史消息里只有 @名称 文本。
+  // 渲染用户气泡时按名称解析成缩略图，这样刷新/重进会话依然能看到素材。
+  // 静态历史只读取所属会话的素材，没有所属会话时不借用当前打开的会话。
+  const sessionAssets = useSessionAssetsStore(selectSessionAssets(identitySessionId));
+  const sessionTeamLeaderIdentity = useConversationLeaderIdentity(timeline ? null : activeSessionId);
+  const teamLeaderIdentity = teamLeaderIdentityOverride ?? sessionTeamLeaderIdentity;
+  // @成员提及：用户气泡内高亮 chip 与「待回复」占位气泡共用一份名册匹配器
+  // （成员名按 显示名/member_id 双轨、最长优先匹配，见 buildTeamMentionMatcher）。
+  const mentionConversationId = useOrganizationConversationKey(identitySessionId);
+  const teamMembers = useSessionStore((s) => s.runtimes[mentionConversationId ?? '']?.teamMembers);
+  const mentionMatcher = useMemo(
+    () =>
+      role === 'user' && content?.includes('@')
+        ? buildTeamMentionMatcher(teamMembers)
+        : null,
+    [content, role, teamMembers],
+  );
+
+  const [isServerTtsPlaying, setIsServerTtsPlaying] = useState(false);
   const [associationFeedbackGiven, setAssociationFeedbackGiven] = useState(false);
   const handleAssociationFeedback = useCallback((type: 'like' | 'ignore' | 'correct') => {
     if (associationFeedbackGiven || !associationSourceRefs || associationSourceRefs.length === 0) return;
@@ -437,11 +719,8 @@ export const MessageItem = memo(function MessageItem({
       });
     });
   }, [associationFeedbackGiven, associationSourceRefs]);
-  // 反思建议确认/拒绝：调 reflection.suggest_accept / suggest_reject（qa-verifier 补的 local_only RPC），
-  // 成功后在本地把该建议标为已处理（不再渲染），后端 mark_suggestion 持久化拒绝/晋升。
-  // 后端语义（P2-37 §10.3.1）：mark() 返回 False = 「这次没落盘、可重试」（磁盘满/目录不可写/权限），
-  // 此时内存队列不变、建议仍在 pending。所以只有 payload 明确 accepted/rejected === true 才移除条目，
-  // 否则保留条目 + 提示用户可重试，避免「界面抹掉了但后端没落盘」的假成功。
+
+  // 反思建议确认/拒绝：只有后端明确落盘成功才从界面移除，否则提示可重试。
   const [reflectionHandled, setReflectionHandled] = useState<Record<string, boolean>>({});
   const handleReflectionSuggestion = useCallback((suggestion: string, accepted: boolean) => {
     const method = accepted ? 'reflection.suggest_accept' : 'reflection.suggest_reject';
@@ -467,14 +746,6 @@ export const MessageItem = memo(function MessageItem({
         notifyNotPersisted();
       });
   }, [t]);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const { tooltip, handlers: tooltipHandlers } = useAdaptiveTooltip({ placement: 'top' });
-  const activeSessionId = useChatStore((state) => state.activeSessionId);
-  // 任务素材（@名称 引用）：素材存在后端，历史消息里只有 @名称 文本。
-  // 渲染用户气泡时按名称解析成缩略图，这样刷新/重进会话依然能看到素材。
-  const sessionAssets = useSessionAssetsStore(selectSessionAssets(activeSessionId));
-  const sessionTeamLeaderIdentity = useConversationLeaderIdentity(activeSessionId);
-  const teamLeaderIdentity = teamLeaderIdentityOverride ?? sessionTeamLeaderIdentity;
 
   // TTS
   const { isSpeaking, speak, stop, isSupported: ttsSupported } = useSpeechSynthesis({
@@ -484,10 +755,13 @@ export const MessageItem = memo(function MessageItem({
 
   // 朗读消息
   const stopGeneratedAudio = useCallback(() => {
+    stopGlobalAudio();
     if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
+      const stopped = audioRef.current;
+      stopped.pause();
+      stopped.currentTime = 0;
       audioRef.current = null;
+      notifySpeechAudio(null);
     }
     setIsAudioPlaying(false);
     setIsServerTtsPlaying(false);
@@ -503,10 +777,13 @@ export const MessageItem = memo(function MessageItem({
       `data:${audioMime || 'audio/mpeg'};base64,${audioBase64}`
     );
     audioRef.current = audio;
+    notifySpeechAudio(audio);
     audio.onended = () => {
+      notifySpeechAudio(null);
       setIsAudioPlaying(false);
     };
     audio.onerror = () => {
+      notifySpeechAudio(null);
       setIsAudioPlaying(false);
     };
 
@@ -520,31 +797,7 @@ export const MessageItem = memo(function MessageItem({
     }
   }, [audioBase64, audioMime, stopGeneratedAudio]);
 
-  const playServerAudio = useCallback(async (base64: string, mime: string) => {
-    stopGeneratedAudio();
-    const audio = new Audio(`data:${mime || 'audio/mpeg'};base64,${base64}`);
-    audioRef.current = audio;
-    audio.onended = () => {
-      setIsAudioPlaying(false);
-      setIsServerTtsPlaying(false);
-    };
-    audio.onerror = () => {
-      setIsAudioPlaying(false);
-      setIsServerTtsPlaying(false);
-    };
-    try {
-      await audio.play();
-      setIsAudioPlaying(true);
-      setIsServerTtsPlaying(true);
-      return true;
-    } catch {
-      setIsAudioPlaying(false);
-      setIsServerTtsPlaying(false);
-      return false;
-    }
-  }, [stopGeneratedAudio]);
-
-  const handleSpeak = useCallback(() => {
+  const handleSpeak = useCallback((text: string) => {
     if (audioBase64) {
       if (isAudioPlaying) {
         stopGeneratedAudio();
@@ -554,6 +807,12 @@ export const MessageItem = memo(function MessageItem({
       return;
     }
 
+    if (isServerTtsPlaying) {
+      stopGlobalAudio();
+      setIsServerTtsPlaying(false);
+      setIsAudioPlaying(false);
+      return;
+    }
     if (isAudioPlaying) {
       stopGeneratedAudio();
       return;
@@ -562,41 +821,40 @@ export const MessageItem = memo(function MessageItem({
       stop();
       return;
     }
-    if (!content) return;
-    const readableContent = a2uiContentToText(content) || content;
-    const cleanContent = sanitizeTtsText(readableContent);
+    const speechSource = text || content;
+    if (!speechSource) return;
+    const readableContent = a2uiContentToText(speechSource) || speechSource;
+    const cleanContent = sanitizeTtsText(readableContent, 2000);
     if (!cleanContent) return;
-    // 优先走墨小鱼的语音通道（墨子系统隐缠序世界女声 stella）；服务端不可用时才退回浏览器朗读。
+    // 优先走墨小鱼的语音通道（流式分块，隐缠序世界女声 stella）；服务端不可用时才退回浏览器朗读。
     void (async () => {
-      const response = await fetchTtsAudio(
-        cleanContent,
-        activeSessionId && activeSessionId !== 'new' ? activeSessionId : undefined
-      );
-      if (response?.success && response.audio_base64) {
-        const played = await playServerAudio(
-          response.audio_base64,
-          response.audio_mime || 'audio/mpeg'
-        );
-        if (played) return;
+      setIsServerTtsPlaying(true);
+      const played = await speakTextStreaming(cleanContent, {
+        maxLength: 2000,
+        onFinished: () => {
+          setIsServerTtsPlaying(false);
+          setIsAudioPlaying(false);
+        },
+      });
+      if (!played) {
+        setIsServerTtsPlaying(false);
+        speak(cleanContent);
       }
-      speak(cleanContent);
     })();
   }, [
-    activeSessionId,
     audioBase64,
     content,
     isAudioPlaying,
+    isServerTtsPlaying,
     isSpeaking,
     playGeneratedAudio,
-    playServerAudio,
     speak,
     stop,
     stopGeneratedAudio,
   ]);
 
-  const handleCopy = useCallback(async () => {
-    if (!content) return;
-    const raw = role === 'user' ? stripUploadDocumentBlocks(stripSwarmflowAdvisory(content)) : content;
+  const handleCopy = useCallback(async (text: string) => {
+    const raw = role === 'user' ? stripUploadDocumentBlocks(stripSwarmflowAdvisory(content)) : text;
     if (!raw) return;
     const copyContent = a2uiContentToText(raw) || raw;
     const ok = await writeClipboard(copyContent);
@@ -620,7 +878,7 @@ export const MessageItem = memo(function MessageItem({
   // 自动朗读新消息（仅助手消息，由父组件通过 autoSpeak 控制）
   useEffect(() => {
     if (autoSpeak && role === 'assistant' && !isStreaming && !hasAutoSpoken && content) {
-      handleSpeak();
+      handleSpeak(content);
       setHasAutoSpoken(true);
     }
   }, [autoSpeak, role, isStreaming, hasAutoSpoken, content, handleSpeak]);
@@ -638,22 +896,56 @@ export const MessageItem = memo(function MessageItem({
     });
   }, [stopGeneratedAudio, stop]);
 
-  // 主动推荐消息 - 使用特殊卡片样式。外层沿用正常 agent 回复的布局（avatar 占位
-  // + gap + chat-bubble-wrapper），使卡片左右边缘与回复正文气泡对齐，避免卡片
-  // 左缘超出回复列。
-  if (message.isProactiveRecommendation) {
-    const withAssistantAvatar = enableAssistantAvatar;
+  function renderTextActions(text: string) {
+    if (!text || hideMeta) return null;
+    const showTTS = role !== 'user' && (ttsSupported || audioBase64 || Boolean(text));
+    const isPlaying = (audioBase64 || isServerTtsPlaying) ? isAudioPlaying : isSpeaking;
     return (
-      <div className={clsx('flex animate-rise justify-start', withAssistantAvatar && 'assistant-row')} data-testid="chat-panel-proactive-row">
-        {withAssistantAvatar && (
-          <div className="assistant-row__avatar" aria-hidden={!showAvatar} data-testid="chat-panel-proactive-avatar">
-            {showAvatar ? <TeamMemberAvatar member="team_leader" /> : null}
+      <>
+        <div className="relative" data-testid="chat-panel-message-copy">
+          <button
+            data-testid="chat-panel-message-copy-btn"
+            data-tooltip={copied ? t('chatUi.copied') : t('chatUi.copyMessage')}
+            {...tooltipHandlers}
+            onClick={() => void handleCopy(text)}
+            className={clsx(
+              'px-1 py-1.5 rounded-md',
+              copied ? 'text-accent' : 'hover:bg-secondary'
+            )}
+          >
+            {copied ? (
+              <Check className="w-4 h-4" strokeWidth={1.5} />
+            ) : (
+              <Copy className="w-4 h-4" strokeWidth={1.5} />
+            )}
+          </button>
+          {tooltip}
+        </div>
+        {showTTS && (
+          <div className="relative" data-testid="chat-panel-message-tts">
+            <button
+              data-testid="chat-panel-message-tts-btn"
+              data-variant={isPlaying ? 'playing' : 'idle'}
+              data-tooltip={isPlaying ? t('chatUi.stopReading') : t('chatUi.readMessage')}
+              {...tooltipHandlers}
+              onClick={() => handleSpeak(text)}
+              className={clsx(
+                'px-1 py-1.5 rounded-md ',
+                isPlaying
+                  ? 'text-accent bg-accent/10'
+                  : 'hover:bg-secondary'
+              )}
+            >
+              {isPlaying ? (
+                <Square className="w-4 h-4 fill-current" strokeWidth={1.5} />
+              ) : (
+                <Volume2 className="w-4 h-4" strokeWidth={1.5} />
+              )}
+            </button>
+            {tooltip}
           </div>
         )}
-        <div className="chat-bubble-wrapper  min-w-0 flex-1" data-testid="chat-panel-proactive-bubble-wrapper">
-          <ProactiveRecommendationCard message={message} />
-        </div>
-      </div>
+      </>
     );
   }
 
@@ -704,6 +996,8 @@ export const MessageItem = memo(function MessageItem({
     // slash 命令输出按命令类型路由：compact 使用时间线分隔条，
     // 其余命令退回通用文本；isCommandOutput 标记不会影响其他 system 消息。
     if (isCommandOutput) {
+      // 任务状态记录只用于恢复压缩任务进度，不作对话展示。
+      if (isCompactTaskStatus) return null;
       const newlineIdx = content.indexOf('\n');
       const command = commandInput ?? (newlineIdx >= 0 ? content.slice(0, newlineIdx) : content);
       const output = commandOutput ?? (newlineIdx >= 0 ? content.slice(newlineIdx + 1).trim() : '');
@@ -747,7 +1041,7 @@ export const MessageItem = memo(function MessageItem({
  	                   </svg>
  	                 </span>
  	                 <span className="font-mono text-sm font-medium text-text" data-testid="chat-panel-session-result-card-title">
- 	                   会话任务：【{description || '未知任务'}】已完成
+	                   {t('chat.sessionTaskCompleted', { description: description || t('chatUi.toolGroup.sessionTaskUnknown') })}
  	                 </span>
  	                 <span className="text-text-muted text-sm">
  	                   {isExpanded ? '▼' : '▶'}
@@ -795,17 +1089,30 @@ export const MessageItem = memo(function MessageItem({
 	           // 面向用户的团队消息直接展示在主会话
 	           if (event.isLeaderToUser || isTeamP2PMessageToUser(event)) {
 	             return (
+	               <div data-testid="chat-panel-user-directed-team-message" data-variant={message.sourceTeamId}>
+                     {message.sourceTeamId && (
+                       <div className="mb-1 text-xs font-medium text-text-muted"
+                         data-testid="chat-panel-message-source-team" data-variant={message.sourceTeamId}>
+                         {sourceTeamLabel}
+                       </div>
+                     )}
 	               <TeamLeaderPlainTextMessage
+	                 renderTextActions={renderTextActions}
 	                 member={event.fromMember}
 	                 content={event.content}
+                     fileItems={message.fileItems}
+                     recipient={event.recipientIsHuman ? event.toMember : undefined}
 	                 messageId={id}
 	                 timestamp={timestamp}
 	                 isStreaming={isStreaming}
 	                 hideMeta={hideMeta}
 	                 showAvatar={showAvatar}
-	                 teamLeaderIdentity={teamLeaderIdentity}
-	                 teamGroupIdentity={teamGroupIdentityOverride}
+	                 teamLeaderIdentity={message.sourceTeamId
+                       ? { agentTemplateId: '', displayName: sourceTeamLabel } : teamLeaderIdentity}
+	                 teamGroupIdentity={message.sourceTeamId ? sourceGroupIdentity : teamGroupIdentityOverride}
+                     sourceTeamId={message.sourceTeamId}
 	               />
+	               </div>
 	             );
 	           }
 	           
@@ -828,6 +1135,7 @@ export const MessageItem = memo(function MessageItem({
 	                       {t('chat.teamBroadcastTarget')}
 	                     </span>
 	                   )}
+	                   <MessageDeliveryInfo event={event} />
 	                   <MarkdownMessageBody
 	                     content={event.content}
 	                     className="team-message-markdown team-message-markdown--inline" data-testid="chat-panel-team-event-card-body"
@@ -853,7 +1161,7 @@ export const MessageItem = memo(function MessageItem({
 	       let messageContent = content;
 	       
 	       if (content.startsWith('team.leader:')) {
-	         const [, jsonStr] = content.split('team.leader:');
+	         const jsonStr = content.slice('team.leader:'.length);
 	         try {
 	           const data = JSON.parse(jsonStr);
 	           messageContent = data.content;
@@ -863,8 +1171,8 @@ export const MessageItem = memo(function MessageItem({
 	       
 	       return (
 	         <TeamLeaderPlainTextMessage
-	           member="team_leader"
-	           content={messageContent || (isStreaming ? '正在接收中...' : '')}
+	           renderTextActions={renderTextActions}
+	           content={messageContent || (isStreaming ? t('chat.receiving') : '')}
 	           messageId={id}
 	           timestamp={timestamp}
 	           isStreaming={isStreaming}
@@ -885,9 +1193,10 @@ export const MessageItem = memo(function MessageItem({
 	     if (teamMemberName) {
 	       return (
 	         <TeamLeaderPlainTextMessage
+	           renderTextActions={renderTextActions}
 	           member={teamMemberName}
               timestamp={timestamp}
-	           content={content || (isStreaming ? '正在接收中...' : '')}
+	           content={content || (isStreaming ? t('chat.receiving') : '')}
 	           messageId={id}
 	           isStreaming={isStreaming}
 	           showAvatar={showAvatar}
@@ -910,11 +1219,6 @@ export const MessageItem = memo(function MessageItem({
   // 历史渲染只展示用户真正输入的原文。
   const isUser = role === 'user';
   const displayContent = isUser ? stripSwarmflowAdvisory(stripUploadDocumentBlocks(content)) : content;
-  const showTTS = Boolean(
-    !isUser && !isStreaming && content && (ttsSupported || audioBase64 || Boolean(content))
-  );
-  const showCopy = Boolean(isUser ? displayContent : content) && !isStreaming;
-  const isPlaying = (audioBase64 || isServerTtsPlaying) ? isAudioPlaying : isSpeaking;
   const rawMediaItems = mediaItems?.length ? mediaItems : null;
   // 上传时改过名的文件，历史消息里只存了原始 filename（displayName 不落盘），刷新页面后会
   // 退化成 EMXN1y8qOw....webp。按路径从会话素材表把用户起的名字补回来。
@@ -952,7 +1256,8 @@ export const MessageItem = memo(function MessageItem({
     ? hasDisplayText || isStreaming
     : Boolean(content) || Boolean(visibleMediaItems) || Boolean(visibleFileItems);
   const showFork = Boolean(
-    onForkFromMessage &&
+    !isEnterprise() &&
+      onForkFromMessage &&
       !isStreaming &&
       (role === 'user' || role === 'assistant') &&
       hasBubbleContent
@@ -974,7 +1279,7 @@ export const MessageItem = memo(function MessageItem({
           {role === 'assistant' && agentTemplateName ? (
             <AgentAvatar agentId={agentTemplateName} alt="" />
           ) : (
-            <TeamMemberAvatar member="team_leader" />
+            <TeamLeaderAvatar />
           )}
         </div>
       ) : null}
@@ -1015,7 +1320,7 @@ export const MessageItem = memo(function MessageItem({
             data-state={isStreaming ? 'streaming' : 'final'}
           >
             {!isUser && message.presentation === 'tool_result' && (
-              <div className="chat-bubble__result-label">{t('chat.toolResultLabel', '工具结果')} · {COMPANION_UI_PROFILE.assistantName}</div>
+              <div className="chat-bubble__result-label">{t('chat.toolResultLabel')} · {COMPANION_UI_PROFILE.assistantName}</div>
             )}
             {isStreaming ? (
               isUser ? (
@@ -1033,9 +1338,14 @@ export const MessageItem = memo(function MessageItem({
               <>
                 {isUser ? (
                   hasDisplayText ? (
-                    <div className="chat-text" data-testid="chat-panel-message-text">
-                      <span className="whitespace-pre-wrap">{renderRichContent(displayContent)}</span>
-                    </div>
+                    <CollapsibleMessage
+                      length={displayContent.length}
+                      className="chat-text"
+                      testId="chat-panel-message-text"
+                      disableCollapse={disableCollapse}
+                    >
+                      <span className="whitespace-pre-wrap">{renderRichContent(displayContent, mentionMatcher)}</span>
+                    </CollapsibleMessage>
                   ) : null
                 ) : (
                   <A2UIMessageContent
@@ -1129,6 +1439,15 @@ export const MessageItem = memo(function MessageItem({
           </div>
         )}
 
+        {!isUser && !isStreaming && !hideMeta && message.outputOrder?.requestId ? (
+          <WebUIHost
+            slotId="conversation.session.content.after"
+            sessionId={activeSessionId}
+            instanceKey={message.outputOrder.requestId}
+            className="mt-2 mb-3"
+          />
+        ) : null}
+
         {!isStreaming && !hideMeta && (
           <div
             data-testid="chat-panel-message-meta"
@@ -1158,52 +1477,7 @@ export const MessageItem = memo(function MessageItem({
               </span>
             )}
 
-            {showCopy && (
-              <div className="relative" data-testid="chat-panel-message-copy">
-                <button
-                  data-testid="chat-panel-message-copy-btn"
-                  data-tooltip={copied ? t('chatUi.copied') : t('chatUi.copyMessage')}
-                  {...tooltipHandlers}
-                  onClick={handleCopy}
-                  className={clsx(
-                    'px-1 py-1.5 rounded-md',
-                    copied ? 'text-accent' : 'hover:bg-secondary'
-                  )}
-                >
-                  {copied ? (
-                    <Check className="w-4 h-4" strokeWidth={1.5} />
-                  ) : (
-                    <Copy className="w-4 h-4" strokeWidth={1.5} />
-                  )}
-                </button>
-                {tooltip}
-              </div>
-            )}
-
-            {showTTS && (
-              <div className="relative" data-testid="chat-panel-message-tts">
-                <button
-                  data-testid="chat-panel-message-tts-btn"
-                  data-variant={isPlaying ? 'playing' : 'idle'}
-                  data-tooltip={isPlaying ? t('chatUi.stopReading') : t('chatUi.readMessage')}
-                  {...tooltipHandlers}
-                  onClick={handleSpeak}
-                  className={clsx(
-                    'px-1 py-1.5 rounded-md ',
-                    isPlaying
-                      ? 'text-accent bg-accent/10'
-                      : 'hover:bg-secondary'
-                  )}
-                >
-                  {isPlaying ? (
-                    <Square className="w-4 h-4 fill-current" strokeWidth={1.5} />
-                  ) : (
-                    <Volume2 className="w-4 h-4" strokeWidth={1.5} />
-                  )}
-                </button>
-                {tooltip}
-              </div>
-            )}
+            {renderTextActions(displayContent)}
 
             {showFork && (
               <div className="relative" data-testid="chat-panel-message-fork">
@@ -1225,7 +1499,29 @@ export const MessageItem = memo(function MessageItem({
                 {tooltip}
               </div>
             )}
+
+            {!isUser && message.outputOrder?.requestId ? (
+              <>
+                <WebUIHost
+                  slotId="message.assistant.meta"
+                  sessionId={activeSessionId}
+                  instanceKey={message.outputOrder.requestId}
+                  layout="row"
+                />
+                <WebUIHost
+                  slotId="conversation.turn.footer.actions"
+                  sessionId={activeSessionId}
+                  instanceKey={message.outputOrder.requestId}
+                  layout="row"
+                />
+              </>
+            ) : null}
           </div>
+        )}
+
+        {/* @成员「已接收待回复」占位：仅在用户消息命中名册成员时渲染，内部自订阅消息流。 */}
+        {isUser && mentionMatcher && !isStreaming && (
+          <MentionReplyPending messageId={id} content={displayContent} />
         )}
       </div>
     </div>
@@ -1270,7 +1566,7 @@ function getSavedSkillTokens(): Set<string> {
   } catch { return new Set<string>(); }
 }
 
-function FileDownloadList({
+export function FileDownloadList({
   files,
   className,
   onPreview,
@@ -1291,19 +1587,24 @@ function FileDownloadList({
     let cancelled = false;
     files.forEach((file, index) => {
       if (!file.download_url) return;
-      fileDownloadHead(file.download_url)
+      const gatewayResource = needsGatewayResource(file.download_url);
+      const enterpriseDownload = !gatewayResource && isEnterprise();
+      const head = gatewayResource
+        ? gatewayFetch(file.download_url, { method: 'HEAD' })
+        : fileDownloadHead(file.download_url);
+      head
         .then((res) => {
           if (!cancelled) {
             setExpiredSet((prev) => {
               const next = new Set(prev);
-              if (res.ok && isEnterprise()) next.delete(index);
-              else if (!res.ok && (!isEnterprise() || [403, 404, 410].includes(res.status))) next.add(index);
+              if (res.ok && enterpriseDownload) next.delete(index);
+              else if (!res.ok && (!enterpriseDownload || [403, 404, 410].includes(res.status))) next.add(index);
               return next;
             });
           }
         })
         .catch(() => {
-          if (!cancelled && !isEnterprise()) {
+          if (!cancelled && !enterpriseDownload) {
             setExpiredSet((prev) => new Set(prev).add(index));
           }
         });
@@ -1311,21 +1612,29 @@ function FileDownloadList({
     return () => { cancelled = true; };
   }, [files]);
 
-  // 挂载时从 localStorage 恢复已保存的技能索引
+  // 按当前令牌重建已保存索引。同路径内容变化会换新 token，旧的「已保存」不能残留。
   useEffect(() => {
     const savedTokens = getSavedSkillTokens();
-    if (savedTokens.size === 0) return;
     const restored = new Set<number>();
     files.forEach((file, index) => {
       const token = resolveFileDownloadToken(file);
       if (token && savedTokens.has(token)) restored.add(index);
     });
-    if (restored.size > 0) setSavedIndex(restored);
+    setSavedIndex(restored);
   }, [files]);
 
   const handleDownload = async (file: FileDownloadItem, index: number) => {
-    if (expiredSet.has(index) || !file.download_url) return;
-    if (isEnterprise() && !(await prepareFileDownload(file.download_url))) {
+    const pathHref = isEnterprise() && file.path
+      ? `/file-api/raw-file?path=${encodeURIComponent(file.path)}`
+      : '';
+    const href = file.download_url || pathHref;
+    if (expiredSet.has(index) || !href) return;
+    if (needsGatewayResource(href)) {
+      try { await downloadGatewayResource(href, file.name || 'download'); }
+      catch { window.alert(t('artifacts.downloadFailed', { name: file.name })); }
+      return;
+    }
+    if (file.download_url && isEnterprise() && !(await prepareFileDownload(file.download_url))) {
       window.alert(t('artifacts.downloadFailed', { name: file.name }));
       return;
     }
@@ -1333,7 +1642,7 @@ function FileDownloadList({
     const pywebviewApi = (window as Window & { pywebview?: { api?: { download_file?: (url: string, filename: string) => DesktopSaveApiResult } } }).pywebview?.api;
     if (pywebviewApi?.download_file) {
       const outcome = await executeDesktopSave(() =>
-        pywebviewApi.download_file!(file.download_url, file.name || 'download')
+        pywebviewApi.download_file!(href, file.name || 'download')
       );
       if (outcome === 'failed') {
         window.alert(t('artifacts.downloadFailed', { name: file.name }));
@@ -1341,7 +1650,7 @@ function FileDownloadList({
       return;
     }
     const link = document.createElement('a');
-    link.href = file.download_url;
+    link.href = href;
     link.download = file.name || '';
     document.body.appendChild(link);
     link.click();
@@ -1439,7 +1748,7 @@ function FileDownloadList({
               aria-label={onPreview ? t('artifacts.openPreview', { name: displayName }) : undefined}
             >
               {isSkill ? (
-                <img
+                <GatewayImage
                   src={skillPackageIcon}
                   alt=""
                   aria-hidden="true"
@@ -1522,7 +1831,7 @@ function FileDownloadList({
             )}
             </div>
             {showImagePreview && (
-              <img
+              <GatewayImage
                 src={file.download_url}
                 alt={displayName}
                 className="chat-panel-file-download-image-preview"
@@ -1531,15 +1840,15 @@ function FileDownloadList({
               />
             )}
             {showVideoPreview && (
-              <video
+              <GatewayVideo
+                src={file.download_url}
                 controls
                 preload="metadata"
                 className="chat-panel-file-download-video-preview"
                 data-testid="chat-panel-file-download-video-preview"
                 onClick={(event) => event.stopPropagation()}
               >
-                <source src={file.download_url} type={file.mime_type} />
-              </video>
+              </GatewayVideo>
             )}
           </div>
         );

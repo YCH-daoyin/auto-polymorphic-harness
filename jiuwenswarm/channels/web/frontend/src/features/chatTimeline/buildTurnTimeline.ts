@@ -91,6 +91,7 @@ export type RenderItem =
       workEndMs: number;
       isStarting: boolean;
       isLastTurn: boolean;
+      replyOutcome?: 'cancelled' | 'error' | 'question';
       hasWork: boolean;
       /** 时间行插在本轮内容顶部，接管了本轮顶部头像时为 true */
       showAvatar: boolean;
@@ -302,16 +303,6 @@ export function buildRenderItems(items: TimelineItem[], isTeamMode: boolean, isP
   };
 
   const pushMessage = (item: Extract<TimelineItem, { type: 'message' }>) => {
-    // 主动推荐消息是系统后台触发的主 agent 话术，不是用户这一轮的回复。
-    // assistant 消息默认沿用 currentTurnId（与上一轮同 turn），会让推荐消息并入
-    // 上一轮 turn——既存 proactive 补丁（buildTurnWorkMeta）据此把该 turn 的
-    // hasWork 置 false，误伤上一轮：上一轮 reasoning 从折叠的 turn chip
-    // （「已完成」）变成展开的 ReasoningBlock（「已完成思考」+ team_leader avatar）。
-    // 给 proactive 消息推进一个独立 turnId，自成一块。insertTurnSummaries 里
-    // 对 proactive 消息做了同样的 flush+turnId+1，两者保持同步。
-    if (item.message.role !== 'user' && item.message.isProactiveRecommendation) {
-      currentTurnId += 1;
-    }
     renderItems.push({
       type: 'message',
       key: item.key,
@@ -340,6 +331,8 @@ export function buildRenderItems(items: TimelineItem[], isTeamMode: boolean, isP
       continue;
     }
 
+    // 成员之间的广播和互聊留在活动卡片，不进主对话框。
+    // 团长对用户、以及私聊给用户的消息不在此列，仍走下面的主会话渲染。
     if (isTeamMemberCollaborationMessage(item.message)) {
       continue;
     }
@@ -382,13 +375,7 @@ export function buildRenderItems(items: TimelineItem[], isTeamMode: boolean, isP
     if (isAssistantReply) {
       const inRunningTurn = isProcessing && renderItem.turnId === activeTurnId;
       renderItem.hideMeta = laterAssistantInTurn || inRunningTurn;
-      // 主动推荐消息是系统后台插入的推荐卡片，不是用户这一轮的后续回复。
-      // 若让它置 laterAssistantInTurn=true，会把它前面的上一轮回复当成「中间文字」
-      // 折叠进 turn chip，导致上一轮 agent 回复正文被整个收起（只剩「已完成」）。
-      // proactive 消息自成一块，不影响其前方回复的折叠判定。
-      if (!renderItem.message.isProactiveRecommendation) {
-        laterAssistantInTurn = true;
-      }
+      laterAssistantInTurn = true;
     }
   }
 
@@ -478,6 +465,7 @@ function insertTurnSummaries(items: RenderItem[], isProcessing: boolean): Render
   let endMs = Number.NEGATIVE_INFINITY;
   let workStartMs = Number.POSITIVE_INFINITY;
   let workEndMs = Number.NEGATIVE_INFINITY;
+  let replyOutcome: Extract<RenderItem, { type: 'turnSummary' }>['replyOutcome'];
   let hasActivity = false;
   let hasWork = false;
   let turnId = 0;
@@ -526,6 +514,7 @@ function insertTurnSummaries(items: RenderItem[], isProcessing: boolean): Render
         workEndMs: Number.isFinite(workEndMs) ? workEndMs : endMs,
         isStarting,
         isLastTurn,
+        ...(replyOutcome ? { replyOutcome } : {}),
         hasWork,
         showAvatar: false,
       };
@@ -557,12 +546,15 @@ function insertTurnSummaries(items: RenderItem[], isProcessing: boolean): Render
     hasWork = false;
     summaryAnchorKey = null;
     runningTurnAnchorKey = null;
+    replyOutcome = undefined;
   };
 
   for (const item of items) {
     if (item.type === 'message' && item.message.role === 'user') {
       flush(false);
       turnId += 1;
+      if (item.message.inputOutcome === 'stopped') replyOutcome = 'cancelled';
+      if (item.message.inputOutcome === 'failed') replyOutcome = 'error';
       if (!item.message.supplementalInput) executionTurnId = turnId;
       if (!item.message.supplementalInput) isStarting = item.message.isTimestampPending === true;
       // 空窗起点仅并入「设目标」消息开启的轮次：goal 插队时上一提问与设目标同属一次
@@ -587,20 +579,6 @@ function insertTurnSummaries(items: RenderItem[], isProcessing: boolean): Render
       turnContentStart = out.length;
       continue;
     }
-    // 主动推荐消息自成一块（与 buildRenderItems 里推进 currentTurnId 对齐）：
-    // 先 flush 掉上一轮，再 +1 进入新 turn，避免推荐消息并入上一轮导致
-    // buildTurnWorkMeta 的 proactive 补丁误把上一轮 hasWork 置 false。
-    let startsOwnBlock = false;
-    if (
-      item.type === 'message' &&
-      item.message.role !== 'user' &&
-      item.message.isProactiveRecommendation
-    ) {
-      flush(false);
-      turnId += 1;
-      isStarting = false;
-      startsOwnBlock = true;
-    }
     // 记录本轮当前末项。历史前插不会改变它，因此已完成轮次身份保持稳定。
     summaryAnchorKey = item.key;
     if (item.type === 'toolGroup') {
@@ -617,6 +595,10 @@ function insertTurnSummaries(items: RenderItem[], isProcessing: boolean): Render
       }
     } else if (item.type === 'message') {
       hasActivity = true;
+      if (replyOutcome !== 'cancelled') {
+        if (item.message.turnError) replyOutcome = 'error';
+        else if (item.message.unansweredQuestion && !replyOutcome) replyOutcome = 'question';
+      }
       // timestamp：首包/落盘时间（排序用）；completedAt：chat.final 收尾（live 流式合并时才有）
       acc(toTimestampMs(item.message.timestamp), true);
       acc(toTimestampMs(item.message.completedAt), true);
@@ -637,10 +619,6 @@ function insertTurnSummaries(items: RenderItem[], isProcessing: boolean): Render
       }
     }
     out.push(item);
-    if (startsOwnBlock) {
-      // 主动推荐卡自成一块：时间行插在卡片之后、后续内容之前。
-      turnContentStart = out.length;
-    }
   }
   flush(true);
   return out;
@@ -820,22 +798,9 @@ export function buildTurnWorkMeta(items: RenderItem[], isProcessing: boolean): M
       map.set(item.turnId, next);
     }
   }
-  // 收集含主动推荐消息的 turnId：proactive 消息是系统插入的推荐（带
-  // isProactiveRecommendation 标记），不该和用户那轮混在一起触发 turn 折叠——
-  // 否则 proactive 触发的主 agent 这轮（带工具/思考）会让用户上一轮回复被收起。
-  // 把含 proactive 的 turn 的 hasWork 置 false，让它不 foldable，上一轮回复保持展开。
-  const proactiveTurnIds = new Set<number>();
-  for (const item of items) {
-    if (item.type === 'message' && item.message?.isProactiveRecommendation) {
-      proactiveTurnIds.add(item.turnId);
-    }
-  }
   for (const meta of map.values()) {
     if (meta.thinkingCount > 0 || meta.toolCount > 0) {
       meta.hasWork = true;
-    }
-    if (proactiveTurnIds.has(meta.turnId)) {
-      meta.hasWork = false;
     }
     const isCurrentExecution = executionTurns.has(meta.turnId)
       ? executionTurns.get(meta.turnId) === executionTurns.get(lastTurnId)

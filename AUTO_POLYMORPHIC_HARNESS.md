@@ -1,10 +1,10 @@
 # Auto-Polymorphic Harness（JiuwenSwarm fork）
 
-> 状态：`v0.2.6-alpha.1` 公开 alpha 预览。基于 JiuwenSwarm / WorkSwarm `0.2.5.beta1`（Apache-2.0），上游仓库：https://github.com/openJiuwen-ai/jiuwenswarm 。
+> 状态：`v0.2.12-alpha.1` 公开 alpha 快照。基于 JiuwenSwarm / WorkSwarm `0.2.12.alpha1`（Apache-2.0），上游仓库：https://github.com/openJiuwen-ai/jiuwenswarm 。
 
 ## 来源与修改声明
 
-本仓库是 upstream 的修改版（modified distribution），不是上游官方发布。主要修改：新增入口元 LLM 四态路由、请求级执行 profile、任务账本、Design 隐藏会话回流、路由实时探针，并修复陪伴轮历史写入与元 LLM 判定权威性问题。原许可证见 `LICENSE`；上游版权与许可声明由上游 LICENSE 保留。实验性 alpha，不提供官方支持。
+本仓库是 upstream 的修改版（modified distribution），不是上游官方发布。主要修改：新增入口元 LLM 四态路由、请求级执行 profile、任务账本、Design 隐藏会话回流、路由实时探针，并修复陪伴轮历史写入与元 LLM 判定权威性问题。当前快照另含项目作用域与会话分段、技能按需动态加载、Memory V3 Phase 1（line 休眠胶囊与唤醒装载）、实时 TTS 口型与隐缠序世界桥。原许可证见 `LICENSE`；上游版权与许可声明由上游 LICENSE 保留。实验性 alpha，不提供官方支持。
 
 ## 这是什么
 
@@ -65,6 +65,8 @@ jiuwenswarm-start --name dev all
 - `jiuwenswarm/server/runtime/task_ledger.py`：任务账本
 - `jiuwenswarm/server/runtime/design_bridge.py`：design handoff 桥
 - `jiuwenswarm/server/agent_ws_server.py`：入口分流、profile override、探针事件
+- `jiuwenswarm/common/memory_v3/`：line 管理、休眠胶囊与唤醒装载（Phase 1）
+- `jiuwenswarm/server/runtime/project_scope.py` + `rails/project_scope_rail.py`：项目作用域与会话分段
 - `jiuwenswarm/channels/web/frontend/src/config/companionUiProfile.ts`：前端形态配置
 
 ## 已知限制（alpha）
@@ -72,7 +74,7 @@ jiuwenswarm-start --name dev all
 - 实验性发布，不提供企业支持；接口可能变动。
 - design 仍依赖隐藏 `team.design` 会话与 DesignerAdapter。
 - 个人形态/头像资产/文档仍在继续拆分，公开版不应默认携带个人设定与私人素材。
-- 仅在单模型环境验证；未吸收上游 0.2.11 的 `mode.set/get`、PTC 等（见评估文档）。
+- 仅在单模型环境验证；Memory V3 目前只做到 line 管理/休眠胶囊/唤醒装载（Phase 1），作用域化召回尚未实现。
 
 ## License 与归属
 

@@ -1,4 +1,21 @@
-export type PublishAssetKind = 'skill' | 'agent_template' | 'agent_group' | 'plugin' | 'mcp';
+export type PublishAssetKind =
+  | 'skill'
+  | 'skillpack'
+  | 'agent_template'
+  | 'agent_group'
+  | 'plugin'
+  | 'mcp'
+  | 'system_plugin'
+  | 'app';
+export type PackPublishMember = {
+  name: string;
+  version?: string;
+  action: 'reuse' | 'publish' | 'blocked';
+  visibility?: 'public';
+  asset_id?: string;
+  review?: string;
+  error?: PublishIssue;
+};
 export type AssetReference = { kind: PublishAssetKind; local_id: string };
 export type AssetPublishOpenRequest = AssetReference & { avatar_url?: string };
 export type PublishMetadata = {
@@ -11,14 +28,22 @@ export type PublishMetadata = {
   visibility: 'public' | 'private';
   dependency_sources?: Record<string, string>;
 };
-export type PublishIssue = string | { code?: string; message?: string; path?: string; [key: string]: unknown };
+export type PublishError = {
+  code?: string;
+  message?: string;
+  detail_key?: string;
+  detail_params?: { field?: string; limit?: string; index?: string; used?: string };
+};
+export type PublishIssue = string | (PublishError & { path?: string; [key: string]: unknown });
 export type PublishRecord = {
+  stage?: string;
+  members?: PackPublishMember[];
   operation_id: string;
   draft_id?: string;
   version?: string;
   execution_status: 'queued' | 'uploading' | 'completed' | 'failed' | 'unknown';
   result: { publish_result: string; asset_id?: string; version?: string; [key: string]: unknown } | null;
-  error: { code?: string; message?: string } | null;
+  error: PublishError | null;
   updated_at?: string | number;
 };
 export type PublishDescription = AssetReference & {
@@ -30,6 +55,8 @@ export type PublishDescription = AssetReference & {
   hub_url?: string;
 };
 export type PublishDraft = {
+  members?: PackPublishMember[];
+  hub_plugin_type?: string;
   draft_id?: string;
   expires_at?: string | number;
   package_name: string;

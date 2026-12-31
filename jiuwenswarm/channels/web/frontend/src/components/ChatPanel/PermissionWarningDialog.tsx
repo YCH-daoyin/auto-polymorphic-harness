@@ -14,6 +14,9 @@ export function PermissionWarningDialog({ onConfirm, onCancel }: PermissionWarni
     <div className="perm-warning-backdrop" data-testid="chat-panel-perm-warning-backdrop" onClick={onCancel}>
       <div
         className="perm-warning-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="perm-warning-title"
         data-testid="chat-panel-perm-warning-modal"
         onClick={(e) => e.stopPropagation()}
       >
@@ -27,7 +30,7 @@ export function PermissionWarningDialog({ onConfirm, onCancel }: PermissionWarni
               />
             </svg>
           </div>
-          <span className="perm-warning-title" data-testid="chat-panel-perm-warning-title">
+          <span id="perm-warning-title" className="perm-warning-title" data-testid="chat-panel-perm-warning-title">
             {t('chat.config.permission.fullAccessWarning.title')}
           </span>
           <button

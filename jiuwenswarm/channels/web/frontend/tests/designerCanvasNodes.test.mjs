@@ -90,6 +90,35 @@ test('library asset becomes an upload node of matching modality', () => {
   assert.equal(video.config.interaction_mode, 'upload');
   assert.equal(video.config.upload.filename, 'walk.mp4');
   assert.equal(video.output_ref.uri, 'blob:walk');
+  // The @ mention list and the assets panel must read the same name
+  // (GitCode #8066 follow-up): a library asset's canvas label is its own
+  // filename, not the generic "Video 1" counter buildManualDesignerNode
+  // uses for a blank/manual node.
+  assert.equal(video.label, 'walk.mp4');
+});
+
+test('buildNodeFromLibraryAsset dedupes against canvas labels, not just other library assets', () => {
+  // A node with this name may already be on canvas via the dock's direct-upload
+  // path, which never touches the asset library -- so the library's own
+  // per-asset dedupe isn't enough; this must re-check canvas labels too.
+  const existing = [{ id: 'n_prior', type: 'image', label: 'dog.png' }];
+  const node = buildNodeFromLibraryAsset({
+    asset: {
+      id: 'asset_dog',
+      filename: 'dog.png',
+      mime_type: 'image/png',
+      kind: 'image',
+      source: 'uploaded',
+      objectUrl: 'blob:dog',
+      size: 12,
+      created_at: 1,
+    },
+    existing,
+    position: { x: 10, y: 20 },
+  });
+  assert.equal(node.label, 'dog-1.png');
+  assert.equal(node.config.upload.filename, 'dog-1.png');
+  assert.equal(node.output_ref.label, 'dog-1.png');
 });
 
 test('positionRightOfNode stacks below an occupied successor slot', () => {
@@ -314,6 +343,17 @@ test('resolvedNodeCanvasSize ignores a zero stored size', () => {
   });
   assert.equal(size.width, 280);
   assert.equal(size.height, 160);
+});
+
+test('resolvedNodeCanvasSize keeps audio cards at the default size so the player fits', () => {
+  const size = resolvedNodeCanvasSize({
+    id: 'n_music',
+    type: 'audio',
+    label: 'BGM',
+    config: { role: 'music', pipeline: 'music' },
+    layout: { x: 340, y: 420, width: 260, height: 120 },
+  });
+  assert.deepEqual(size, { width: 280, height: 160 });
 });
 
 test('resolvedNodeCanvasSize uses the canvas ratio on default landscape cards', () => {

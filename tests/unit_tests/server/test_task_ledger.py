@@ -103,3 +103,27 @@ def test_promote_confirmed_lessons_to_memory_and_token_budget(tmp_path):
     snap = tl.task_snapshot(ws, "t5")
     assert len(ctx) <= 1200
     assert len(ctx) < len(json.dumps(snap, ensure_ascii=False))
+
+
+def test_schema_initialization_runs_once_per_database_path(tmp_path):
+    import sqlite3
+    ws = tmp_path
+    tl.create_task(ws, "s1", title="t", task_id="t1", now=1)
+    db = tl.ledger_path(ws)
+    conn = sqlite3.connect(str(db))
+    conn.execute("DROP TABLE task_lessons")
+    conn.commit()
+    conn.close()
+    # A second connect must not re-run the DDL block (otherwise it would recreate the table).
+    tl.get_active_task(ws, "s1")
+    conn = sqlite3.connect(str(db))
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    conn.close()
+    assert "task_lessons" not in names
+
+
+def test_observe_harness_event_tolerates_unusable_workspace(tmp_path):
+    bad = tmp_path / "blocked"
+    bad.write_text("not a directory", encoding="utf-8")
+    # Must not raise even though the ledger database cannot be opened under `bad`.
+    tl.observe_harness_event(bad / "sub", "s1", "chat.tool_call", {"tool_call": {"name": "bash"}})

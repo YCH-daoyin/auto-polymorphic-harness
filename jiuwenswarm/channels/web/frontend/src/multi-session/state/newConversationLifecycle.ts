@@ -12,17 +12,27 @@ import { toDisplaySessionTitle } from '../../utils/documentMessage';
 
 export const NEW_CONVERSATION_ID = 'new';
 
+export function moveConversationDraft(sourceId: string, targetId: string): boolean {
+  const store = useChatStore.getState();
+  const source = store.getRuntime(sourceId);
+  if (sourceId === targetId || !source?.inputValue || !store.getRuntime(targetId)) return false;
+  store.setInputValue(targetId, source.inputValue, source.inputSkillPositions);
+  store.setInputValue(sourceId, '');
+  return true;
+}
+
 interface ConversationRuntimeSettings {
   mode: AgentMode;
   selectedModelName: string | null;
   selectedModelSelection?: ModelSelection | null;
+  moaModelEnabled?: boolean;
   projectDir?: string | null;
   persistSession?: boolean;
 }
 
 export type NewConversationEntrySettings = Pick<
   ConversationRuntimeSettings,
-  'mode' | 'selectedModelName' | 'selectedModelSelection'
+  'mode' | 'selectedModelName' | 'selectedModelSelection' | 'moaModelEnabled'
 >;
 
 export function resolveNewConversationEntrySettings(
@@ -46,7 +56,7 @@ export function createConversationTitle(content: string): string {
 
 function applyRuntimeSettings(
   sessionId: string,
-  { mode, selectedModelName, selectedModelSelection, projectDir, persistSession = false }: ConversationRuntimeSettings,
+  { mode, selectedModelName, selectedModelSelection, moaModelEnabled, projectDir, persistSession = false }: ConversationRuntimeSettings,
 ): void {
   ensureSessionRuntimes(sessionId);
   useSessionStore.getState().setMode(sessionId, mode);
@@ -58,6 +68,9 @@ function applyRuntimeSettings(
   if (selectedModelSelection !== undefined) {
     useSessionStore.getState().setSelectedModelSelection(sessionId, selectedModelSelection);
   }
+  if (moaModelEnabled !== undefined) {
+    useSessionStore.getState().setMoaModelEnabled(sessionId, moaModelEnabled);
+  }
   if (projectDir) {
     useSessionStore.getState().setProjectDirectory(sessionId, projectDir);
   }
@@ -66,6 +79,7 @@ function applyRuntimeSettings(
 
 export function resetNewConversationRuntime(settings: ConversationRuntimeSettings): void {
   const preservedDraft = useChatStore.getState().getRuntime(NEW_CONVERSATION_ID)?.inputValue ?? '';
+  const preservedSkillPositions = useChatStore.getState().getRuntime(NEW_CONVERSATION_ID)?.inputSkillPositions ?? [];
   // 草稿会话（'new'）的专家/专家团选择、技能选择与输入草稿一样只存在于内存 runtime
   // （sessionStore 对 'new' 刻意不落 localStorage），removeRuntime 重建会丢，
   // 表现为切到其他会话再回新建页时技能 tag / 专家 tag 消失而文字还在（#5771）。
@@ -95,9 +109,7 @@ export function resetNewConversationRuntime(settings: ConversationRuntimeSetting
   for (const skill of preservedSelectedSkills) {
     useSessionStore.getState().addSelectedSkill(NEW_CONVERSATION_ID, skill);
   }
-  if (preservedDraft) {
-    useChatStore.getState().setInputValue(NEW_CONVERSATION_ID, preservedDraft);
-  }
+  useChatStore.getState().setInputValue(NEW_CONVERSATION_ID, preservedDraft, preservedSkillPositions);
   useChatStore.getState().setActiveSessionId(NEW_CONVERSATION_ID);
 }
 
@@ -106,7 +118,7 @@ export function registerCreatedConversation(
   settings: ConversationRuntimeSettings,
   createdAt = Date.now(),
   initialContent = '',
-  workContext: Partial<Pick<Session, 'project_id' | 'project_dir' | 'work_mode' | 'persist_session'>> = {},
+  workContext: Partial<Pick<Session, 'project_id' | 'project_dir' | 'work_mode' | 'persist_session' | 'permission_selection'>> = {},
 ): Session {
   applyRuntimeSettings(sessionId, settings);
   useChatStore.getState().setProcessing(sessionId, true);
@@ -119,8 +131,10 @@ export function registerCreatedConversation(
     project_dir: workContext.project_dir || settings.projectDir || '',
     persist_session: workContext.persist_session === true,
     work_mode: workContext.work_mode,
+    permission_selection: workContext.permission_selection,
     mode: settings.mode,
     model_selection: useSessionStore.getState().getRuntime(sessionId)?.selectedModelSelection ?? null,
+    moa_model_enabled: settings.moaModelEnabled !== false,
     status: 'active',
     message_count: 0,
     created_at: timestamp,
@@ -130,6 +144,9 @@ export function registerCreatedConversation(
     is_processing: true,
   };
   locallyCreatedConversations.set(sessionId, session);
+  if (settings.mode === 'team' && session.permission_selection) {
+    useSessionStore.getState().setSessionPermissionSelection(sessionId, session.permission_selection);
+  }
   useSessionStore.getState().addSession(session);
   return session;
 }

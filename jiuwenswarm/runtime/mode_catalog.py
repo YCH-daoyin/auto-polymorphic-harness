@@ -7,13 +7,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from gateway.common.mode_matrix import (
+from agent_gateway.common.mode_matrix import (
     NEW_AGENT_CODE_NORMAL,
     NEW_AGENT_CODE_PLAN,
     NEW_AGENT_WORK_NORMAL,
     NEW_AGENT_WORK_PLAN,
     deprecate_mode,
 )
+from jiuwenswarm.common.eval_mode import NORMAL_MODE, is_normal_mode
 
 RuntimeWorkMode = Literal["work", "code"]
 
@@ -81,6 +82,12 @@ _SINGLE_AGENT_MODES = (
         is_plan=True,
         supports_custom_agent_definitions=True,
     ),
+    RuntimeModeDescriptor(
+        mode=NORMAL_MODE,
+        work_mode="code",
+        is_plan=False,
+        supports_custom_agent_definitions=False,
+    ),
 )
 
 
@@ -91,7 +98,7 @@ def list_mode_capabilities() -> ModeCatalogResult:
 
 def resolve_mode_capability(requested: object) -> RuntimeModeDescriptor:
     """Resolve a canonical mode while retaining supported legacy aliases."""
-    normalized = deprecate_mode(requested)
+    normalized = NORMAL_MODE if is_normal_mode(requested) else deprecate_mode(requested)
     target = normalized.strip() if isinstance(normalized, str) else ""
     if not target:
         raise ModeCatalogError("mode is required", code="BAD_REQUEST")

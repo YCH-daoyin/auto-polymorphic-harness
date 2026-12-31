@@ -30,6 +30,13 @@ PLAN_ENTRY_SOURCES: frozenset[str] = frozenset(
 """``plan_entry_source`` 字段的合法取值集合（防重入闸门只认这几种）。"""
 
 
+class ExecutionSettings(TypedDict, total=False):
+    """Team-session environment policy supplied by the host UI on ``chat.send``."""
+
+    independent_git_identity: bool
+    environment: dict[str, str | None]
+
+
 class ChatSendParams(TypedDict, total=False):
     """chat.send 参数契约（TypedDict，供类型标注与文档）。
 
@@ -48,8 +55,18 @@ class ChatSendParams(TypedDict, total=False):
     """
 
     content: str
-    group_members: list[dict]
     """用户消息正文（主字段）。保留 /skill 等标记原样，不剥离。"""
+
+    group_id: NotRequired[str]
+    """Managed group ID; the server resolves the session after checking ownership.
+
+    Group clients can omit session_id. If both IDs are supplied, they must match.
+    """
+
+    group_members: list[dict]
+
+    intent: NotRequired[Literal["chat", "task"]]
+    """Group input intent. Mentions alone do not create executions."""
 
     message: NotRequired[str]
     """创建/修改 Skill 等场景的约定字段，与 content 等价。"""
@@ -80,10 +97,25 @@ class ChatSendParams(TypedDict, total=False):
     """请求级元数据。创建/修改 Skill 时含 ``scene``（create_skill|edit_skill）、
     可选 ``target_skill``，以及编辑场景可选 ``target_skill_type``
     （``skill`` / ``swarm_skill`` / ``multimodal_skill``）。
+    广场打开已收入 ``workswarm-builtin`` 的子能力时，``scene`` 为
+    ``use_builtin_capability``，并带 ``capability``。
+    """
+
+    extension_params: NotRequired[dict[str, dict]]
+    """Request-local plugin parameters, keyed by package namespace.
+
+    Omitted means an empty map. ``chat.params`` may normalize or reject it
+    before native Agent input. These values do not override platform fields.
     """
 
     mode: NotRequired[str]
     """运行模式。如 agent.plan / agent.fast / code.normal / code.team / team。"""
+
+    ui_language: NotRequired[Literal["zh", "en"]]
+    """当前页面界面语言（本请求覆盖）。
+
+    只控制 Web 界面自身的语言（前端 i18n），不参与回复语言、lead-in 或团队文案决议。
+    """
 
     attachments: NotRequired[list[dict]]
     """附件列表（@file 等）。结构待统一定义。"""
@@ -146,8 +178,11 @@ class ChatSendParams(TypedDict, total=False):
     request_id: NotRequired[str]
     """请求 ID（interrupt resume / 问答回复场景关联）。"""
 
+    interrupt_id: NotRequired[str]
+    """所答中断的 id，取自 ``chat.ask_user_question`` 事件的同名字段；升级前挂起的会话没有。"""
+
     source: NotRequired[str]
-    """来源标识（如 permission_interrupt / confirm_interrupt / ask_user_interrupt / evolution_interrupt）。"""
+    """来源标识；回答中断时取 ``gateway.common.interrupt_resume.INTERRUPT_RESUME_SOURCES`` 之一。"""
 
     is_supplement: NotRequired[bool]
     """是否为补充请求（Gateway 用于判断 supplement 流程）。"""
@@ -198,11 +233,27 @@ class ChatSendParams(TypedDict, total=False):
     plugin_names: NotRequired[list[str]]
     """Desired plugin package names for this turn ([] clears all)."""
 
+    execution_settings: NotRequired[ExecutionSettings]
+    """Code-team execution policy for this turn.
+
+    Supports independent_git_identity (bool) and environment (string/null values).
+    The first turn seeds the session record; a later turn merges only the
+    fields it carries into the committed record (compare-and-swap), so the
+    change applies to the members' next tool calls. Omit it to keep the
+    committed policy. The committed value is mirrored to session metadata
+    as ``execution_settings`` for clients to restore.
+    """
+
     enable_swarmflow: NotRequired[bool]
     """Whether Swarmflow is enabled for this session's Team mode.
 
     When True, the server activates the swarmflow orchestration loop for the
-    session; when False or absent, swarmflow stays off.
+    session; when False, it stays off for the request. Omit the field when the
+    user never expressed a preference: the server then falls back to the
+    session's persisted choice > the enterprise ``default_enabled`` >
+    ``config.yaml`` ``enable_swarmflow``. Always sending an explicit ``False``
+    occupies the request-params tier and permanently defeats the enterprise
+    default.
     """
 
     swarmflow_budget: NotRequired[int]
@@ -233,4 +284,24 @@ class ChatSendParams(TypedDict, total=False):
     mode must be scheduled). Fixed once the session's team is built, like
     ``team_dispatch_mode``; absent keeps the session's persisted value (first
     request falls back to the team config's ``bootstrap_mode``).
+    """
+
+    team_leader_harness: NotRequired[Literal["jiuwen", "claude", "codex"]]
+    """Session-level harness the Team leader runs on (``LeaderSpec.cli_agent``).
+
+    ``"jiuwen"`` is the native DeepAgent leader; ``"claude"`` / ``"codex"``
+    run the leader on that third-party harness, which must be enabled under
+    the team's ``external_cli_agents``. Fixed once the session's team is
+    built: a later different value is ignored and the leader keeps its
+    harness. Absent keeps the session's persisted value (first request falls
+    back to the team config's ``leader.cli_agent``).
+    """
+
+    team_enable_hitt: NotRequired[bool]
+    """Session-level Human-in-the-Team switch (``TeamAgentSpec.enable_hitt``).
+
+    True opens the HITT capability ceiling so the leader may bring human
+    members into the team; False forbids it. Fixed once the session's team is
+    built, like ``team_dispatch_mode``; absent keeps the session's persisted
+    value (first request falls back to the team config's ``enable_hitt``).
     """

@@ -1,4 +1,4 @@
-import type { AgentMode } from './index';
+import type { AgentMode, ModelSelection } from './index';
 
 export interface CronRunUpdate {
   event_id: string;
@@ -35,8 +35,14 @@ export interface CronJobDTO {
   delete_after_run?: boolean;
   timeout_seconds?: number;
   project_id: string;
+  work_mode?: 'work' | 'code';
   last_session_id?: string;
+  /** 正在执行的会话（企业版 list 挂载，供前端订 live） */
+  active_session_id?: string;
   model_name?: string;
+  // 稳定模型选择（对齐后端 CronJob.model_selection）；有值时执行侧按它定位模型，
+  // model_name 仅作展示/旧链路兜底——目录里出现重名模型时仅靠名字反查会失败
+  model_selection?: ModelSelection | null;
 }
 
 /** UI 层展示用结构，来自 CronJobDTO 派生（见 cronJobToUI） */
@@ -44,15 +50,19 @@ export interface CronTaskUI {
   id: string;
   name: string;
   projectId: string;
+  workMode?: 'work' | 'code';
   projectName: string | null;
   description: string;
   modelName: string | null;
+  modelSelection: ModelSelection | null;
   /** 执行模式：单Agent('agent')/集群('team')，从后端 mode 归一而来，见 CronPanel/index.tsx cronJobToUI */
   mode: AgentMode;
   cronExpr: string;
   timezone: string;
   /** 提前唤醒秒数：在计划推送时间前启动 Agent；0 表示到点执行 */
   wakeOffsetSeconds: number;
+  /** 执行超时秒数，对应后端 CronJob.timeout_seconds；null 表示用后端默认 3600 */
+  timeoutSeconds: number | null;
   enabled: boolean;
   expired: boolean;
   deliveryChannel: string;

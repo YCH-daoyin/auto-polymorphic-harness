@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.cron.feedback_stats_cron import count_valid_feedback
+from jiuwenswarm.gateway.cron.feedback_stats_cron import count_valid_feedback
 
 
 def test_count_valid_feedback_dedup_by_source_ref(tmp_path) -> None:

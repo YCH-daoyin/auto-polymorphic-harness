@@ -36,7 +36,7 @@ _HISTORY: dict[str, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=8)
 
 
 _USER_INPUT_ORIGINS = {
-    "web", "user", "normal", "external_user_authored",
+    "web", "user", "normal", "external_user_authored", "stackchan",
     # Web 前端真实传值（frontend useWebSocket.ts）：用户手打/点建议/粘贴都算人说话。
     "manual_free_text", "starter_click", "default_reply",
     "tab_suggestion", "prompt_suggestion", "pasted_or_unknown",
@@ -47,6 +47,20 @@ def is_light_chat_origin(origin: object) -> bool:
     """只有正常用户来话能进闲聊通道；世界事件/定时/重启验证必须走完整 harness。"""
     value = str(origin or "").strip().lower()
     return value == "" or value in _USER_INPUT_ORIGINS
+
+
+def looks_like_small_talk(text: str) -> bool:
+    """Conservative chat classifier for rule fallback when the meta LLM is down.
+
+    Only short, single-line, non-task text may enter the companion channel by
+    rule; everything else goes back to the full harness (work). This keeps
+    scheduled prompts, documents and multi-line instructions out of the lossy
+    companion path.
+    """
+    t = str(text or "").strip()
+    if not t or "\n" in t or len(t) > 30:
+        return False
+    return not _TASK_HINTS.search(t)
 
 
 def route_user_text(text: str, session_id: str = "") -> str:
@@ -122,7 +136,7 @@ def build_chat_system_prompt(*, workspace: Path | None = None) -> str:
 
 def _workspace() -> Path | None:
     try:
-        from jiuwenswarm.common.utils import get_agent_workspace_dir
+        from jiuwenswarm.common.paths import get_agent_workspace_dir
 
         return Path(get_agent_workspace_dir())
     except Exception:
@@ -181,6 +195,59 @@ async def call_chat_model(
         return ""
 
 
+async def call_chat_model_message(
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    max_tokens: int = 800,
+    temperature: float = 0.6,
+    timeout: float = 60.0,
+) -> dict[str, Any] | None:
+    """一次 chat completion，保留 assistant message 原样（含 tool_calls）；失败返回 None。
+
+    陪伴通道要给她隐缠序世界的手：工具声明走 OpenAI 兼容的 ``tools``，
+    返回的 ``tool_calls`` 由调用方执行后再喂回来。
+    """
+    entry = _model_entry()
+    if entry is None:
+        return None
+    mcc = dict(entry.get("model_client_config") or {})
+    api_base = str(mcc.get("api_base") or "").rstrip("/")
+    api_key = str(mcc.get("api_key") or "")
+    model = str(mcc.get("model_name") or "deepseek-flash")
+    if not api_base:
+        return None
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(
+                api_base + "/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+        if resp.status_code >= 400:
+            return None
+        data = resp.json()
+        message = ((data.get("choices") or [{}])[0].get("message") or {})
+        if isinstance(message, dict):
+            usage = data.get("usage")
+            if isinstance(usage, dict):
+                message = {**message, "_usage": usage}
+            return message
+        return None
+    except Exception:
+        return None
+
+
 async def light_chat_reply(text: str, session_id: str = "default") -> str:
     """一次轻量模型调用（不带工具、不流式 reasoning），返回纯文本。"""
     history = _HISTORY[session_id]
@@ -196,6 +263,6 @@ async def light_chat_reply(text: str, session_id: str = "default") -> str:
 
 
 __all__ = [
-    "is_light_chat_origin", "route_user_text", "build_chat_system_prompt",
-    "light_chat_reply", "call_chat_model",
+    "is_light_chat_origin", "looks_like_small_talk", "route_user_text", "build_chat_system_prompt",
+    "light_chat_reply", "call_chat_model", "call_chat_model_message",
 ]

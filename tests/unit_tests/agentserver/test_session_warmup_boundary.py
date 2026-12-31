@@ -116,6 +116,36 @@ async def test_stream_chat_passes_history_boundary_to_mcp_reconcile(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mode", ["normal", "agent.work.normal", "agent.code.normal"])
+async def test_eval_checks_input_without_history_or_completion(monkeypatch, stream, mode):
+    monkeypatch.setenv("JIUWENSWARM_EVAL_SKIP_PROCESS_HISTORY", "1")
+    facade, reconcile = _chat_facade(monkeypatch)
+    request = _request(stream=stream)
+    request.req_method = ReqMethod.CHAT_SEND
+    request.channel_id = "default"
+    request.params["mode"] = mode
+    guard = AsyncMock()
+    monkeypatch.setattr(interface_module, "_check_user_input_guard", guard)
+    monkeypatch.setattr(interface_module, "_complete_history_request", lambda *a, **kw: pytest.fail("completion"))
+    from jiuwenswarm.server.runtime.session import history_events, session_history
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("evaluation wrote a transcript")
+
+    monkeypatch.setattr(history_events, "try_append_platform_history", unexpected)
+    monkeypatch.setattr(session_history, "append_history_record", unexpected)
+    monkeypatch.setattr(interface_module, "append_history_record", unexpected)
+    if stream:
+        async for _ in facade.process_message_stream(request):
+            pass
+    else:
+        assert (await facade.process_message(request)).ok
+    guard.assert_awaited_once()
+    reconcile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("enhanced", [True, False])
 async def test_chat_selection_reaches_the_instance_boundary_before_processing(monkeypatch, enhanced):
     facade, reconcile = _chat_facade(monkeypatch)
@@ -328,7 +358,8 @@ async def test_real_external_child_skips_deep_bootstrap_and_history(monkeypatch)
     await parent.cleanup()
 
 
-def test_moa_bootstrap_consumes_request_and_keeps_aggregator_on_reload(monkeypatch):
+@pytest.mark.asyncio
+async def test_moa_bootstrap_consumes_request_and_keeps_aggregator_on_reload(monkeypatch):
     from jiuwenswarm.server.runtime import moa_runtime
 
     adapter = JiuWenSwarmDeepAdapter()
@@ -338,9 +369,9 @@ def test_moa_bootstrap_consumes_request_and_keeps_aggregator_on_reload(monkeypat
     adapter._instance_overrides = {"moa_model_selection": {"type": "model_group", "id": "group-a"}}
     aggregator = SimpleNamespace(model_client_config={}, model_config=SimpleNamespace())
     runtime = SimpleNamespace(aggregator=aggregator, fingerprint="group-snapshot", model_name="aggregator")
-    monkeypatch.setattr(moa_runtime, "build_moa_runtime", lambda *_args, **_kwargs: runtime)
+    monkeypatch.setattr(moa_runtime, "build_moa_runtime", AsyncMock(return_value=runtime))
 
-    model = adapter._prepare_moa_for_build({"experimental": {"multi_model_collaboration_enabled": True}})
+    model = await adapter._prepare_moa_for_build({"experimental": {"multi_model_collaboration_enabled": True}})
 
     assert model is aggregator
     assert adapter._initial_execution_request is None

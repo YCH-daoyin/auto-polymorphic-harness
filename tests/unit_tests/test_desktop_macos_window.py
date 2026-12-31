@@ -83,7 +83,7 @@ def test_macos_close_hides_window_and_dock_reopens_it(
         types.SimpleNamespace(BrowserView=browser_view),
     )
     monkeypatch.setattr(desktop_app.sys, "platform", "darwin")
-    monkeypatch.setattr(desktop_app, "get_logs_dir", lambda: tmp_path / "logs")
+    monkeypatch.setattr(desktop_app, "get_channel_logs_dir", lambda: tmp_path / "logs")
 
     runtime = desktop_app.DesktopRuntime(
         frontend_host="127.0.0.1",
@@ -126,7 +126,7 @@ def test_non_macos_close_button_is_unchanged(desktop_app, monkeypatch, tmp_path)
             native_calls.append(button_type)
 
     monkeypatch.setattr(desktop_app.sys, "platform", "win32")
-    monkeypatch.setattr(desktop_app, "get_logs_dir", lambda: tmp_path / "logs")
+    monkeypatch.setattr(desktop_app, "get_channel_logs_dir", lambda: tmp_path / "logs")
     runtime = desktop_app.DesktopRuntime(
         frontend_host="127.0.0.1",
         ports=calculate_instance_ports(0),
@@ -154,7 +154,7 @@ def test_explicit_macos_exit_allows_window_destruction(
     monkeypatch.setattr(desktop_app.sys, "platform", "darwin")
     monkeypatch.setattr(desktop_app.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(desktop_app.threading, "Thread", ImmediateThread)
-    monkeypatch.setattr(desktop_app, "get_logs_dir", lambda: tmp_path / "logs")
+    monkeypatch.setattr(desktop_app, "get_channel_logs_dir", lambda: tmp_path / "logs")
     runtime = desktop_app.DesktopRuntime(
         frontend_host="127.0.0.1",
         ports=calculate_instance_ports(0),
@@ -183,7 +183,7 @@ def test_macos_context_paste_dispatches_native_action_on_ui_thread(desktop_app, 
     monkeypatch.setitem(sys.modules, "PyObjCTools", types.SimpleNamespace(
         AppHelper=types.SimpleNamespace(callAfter=call_after),
     ))
-    monkeypatch.setattr(desktop_app, "get_logs_dir", lambda: tmp_path / "logs")
+    monkeypatch.setattr(desktop_app, "get_channel_logs_dir", lambda: tmp_path / "logs")
     runtime = desktop_app.DesktopRuntime(frontend_host="127.0.0.1", ports=calculate_instance_ports(0))
     runtime.window = types.SimpleNamespace(native=types.SimpleNamespace(firstResponder=lambda: Responder()))
     monkeypatch.setattr(desktop_app.sys, "platform", "darwin")
@@ -201,3 +201,46 @@ def test_pywebview_native_paste_api_is_only_exposed_on_macos(desktop_app, monkey
     assert callable(desktop_app._WindowApi(runtime).paste_clipboard)
     monkeypatch.setattr(desktop_app.sys, "platform", "win32")
     assert not hasattr(desktop_app._WindowApi(runtime), "paste_clipboard")
+
+
+@pytest.mark.parametrize(
+    ("scheme", "host", "port", "media_type", "expected"),
+    [
+        ("http", "127.0.0.1", 5173, 1, 1),
+        ("http", "127.0.0.1", 5174, 1, 2),
+        ("http", "localhost", 5173, 1, 2),
+        ("https", "127.0.0.1", 5173, 1, 2),
+        ("http", "external.example", 5173, 1, 2),
+        ("http", "127.0.0.1", 0, 1, 2),
+        ("http", "127.0.0.1", 5173, 0, 2),
+        ("http", "127.0.0.1", 5173, 2, 2),
+    ],
+)
+def test_macos_microphone_requires_exact_frontend_origin(
+    desktop_app, monkeypatch, scheme, host, port, media_type, expected,
+):
+    callbacks = []
+    delegate = type("BrowserDelegate", (), {})
+    objc = types.SimpleNamespace(
+        selector=lambda callback, **kwargs: callback,
+        classAddMethods=lambda cls, methods: callbacks.extend(methods),
+    )
+    monkeypatch.setitem(sys.modules, "objc", objc)
+    monkeypatch.setitem(sys.modules, "webview.platforms.cocoa", types.SimpleNamespace(
+        BrowserView=types.SimpleNamespace(BrowserDelegate=delegate),
+    ))
+    monkeypatch.setattr(desktop_app.sys, "platform", "darwin")
+    frontend = ["http://127.0.0.1:5173"]
+    desktop_app._install_macos_media_capture_permission(lambda: frontend[0])
+    origin = types.SimpleNamespace(protocol=lambda: scheme, host=lambda: host, port=lambda: port)
+    decisions = []
+    callbacks[0](None, None, origin, None, media_type, decisions.append)
+    assert decisions == [expected]
+    # Port changes are read at request time, not captured during startup.
+    frontend[0] = "http://127.0.0.1:6000"
+    decisions.clear()
+    callbacks[0](None, None, origin, None, media_type, decisions.append)
+    assert decisions == [2]
+    decisions.clear()
+    callbacks[0](None, None, None, None, media_type, decisions.append)
+    assert decisions == [2]

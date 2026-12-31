@@ -1,5 +1,10 @@
 # coding: utf-8
-from jiuwenswarm.server.runtime.chat_router import build_chat_system_prompt, is_light_chat_origin, route_user_text
+from jiuwenswarm.server.runtime.chat_router import (
+    build_chat_system_prompt,
+    is_light_chat_origin,
+    looks_like_small_talk,
+    route_user_text,
+)
 
 
 def test_casual_chat_routes_to_chat():
@@ -31,3 +36,12 @@ def test_world_event_never_enters_light_chat():
     assert not is_light_chat_origin("world_event")
     assert not is_light_chat_origin("self_restart_continue")
     assert not is_light_chat_origin("commitment_due")
+
+
+def test_rule_fallback_small_talk_only():
+    assert looks_like_small_talk("你吃醋不呀？就随口问问，别当真。")
+    assert looks_like_small_talk("哈哈晚安")
+    assert looks_like_small_talk("继续")
+    assert not looks_like_small_talk("执行每日反思。先读这份格式契约，严格按它产出：\n/home/x/REFLECTION-FORMAT.md")
+    assert not looks_like_small_talk("问问老姚：Stack-chan 到货了没有？如果到了，就按 docs/zh/Stack-chan/00-方案.md 从 Phase 1 开始")
+    assert not looks_like_small_talk("帮我修一下脚本")

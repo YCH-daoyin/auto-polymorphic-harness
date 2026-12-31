@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  DESIGNER_UPLOAD_TOO_LARGE,
+  isDesignerUploadTooLarge,
   buildUploadedDesignerNode,
   canReplaceUploadedNode,
   storeDesignerUpload,
@@ -41,6 +43,10 @@ test('buildUploadedDesignerNode creates an upload-mode node backed by the stored
   assert.equal(node.type, 'image');
   assert.equal(node.config.interaction_mode, 'upload');
   assert.equal(node.config.user_replaced_output, true);
+  // The canvas title, the @ mention list and the assets panel must all read
+  // the same name (GitCode #8066 follow-up): the node label is the file's own
+  // name, not the generic "Image N" counter a blank/manual node gets.
+  assert.equal(node.label, 'cat.png');
   assert.deepEqual(node.config.upload, {
     filename: 'cat.png',
     asset_id: '',
@@ -54,6 +60,19 @@ test('buildUploadedDesignerNode creates an upload-mode node backed by the stored
     label: 'cat.png',
   });
   assert.equal(canReplaceUploadedNode(node), true);
+});
+
+test('buildUploadedDesignerNode dedupes the name against every existing canvas label', () => {
+  const existing = [{ id: 'n_a', type: 'image', label: 'cat.png' }];
+  const node = buildUploadedDesignerNode({
+    kind: 'image',
+    stored,
+    existing,
+    position: { x: 10, y: 20 },
+  });
+  assert.equal(node.label, 'cat-1.png');
+  assert.equal(node.config.upload.filename, 'cat-1.png');
+  assert.equal(node.output_ref.label, 'cat-1.png');
 });
 
 test('uploadedNodeConfig swaps the upload while keeping unrelated config', () => {
@@ -82,6 +101,14 @@ test('storeDesignerUpload rejects files over 32 MB before reading them', async (
   await assert.rejects(storeDesignerUpload(oversized), { message: 'file_too_large' });
 });
 
+test('imported media inputs allow replacement before the first upload', () => {
+  for (const [type, filename] of [['image', 'still.png'], ['video', 'clip.mp4'], ['audio', 'voice.wav']]) {
+    assert.equal(canReplaceUploadedNode({ type, config: { interaction_mode: 'upload', upload: { filename } } }), true);
+    assert.equal(canReplaceUploadedNode({ type, config: { interaction_mode: 'upload' } }), true);
+  }
+  assert.equal(canReplaceUploadedNode({ type: 'text', config: { interaction_mode: 'upload' } }), false);
+});
+
 test('canReplaceUploadedNode rejects generated and chat-reference nodes', () => {
   assert.equal(
     canReplaceUploadedNode({ id: 'n1', type: 'image', config: { interaction_mode: 'generate' } }),
@@ -97,4 +124,24 @@ test('canReplaceUploadedNode rejects generated and chat-reference nodes', () => 
     false,
   );
   assert.equal(canReplaceUploadedNode(null), false);
+});
+
+const MB = 1024 * 1024;
+
+test('isDesignerUploadTooLarge allows videos up to 1 GB and other media up to 32 MB', () => {
+  assert.equal(isDesignerUploadTooLarge({ size: 1024 * MB, type: 'video/mp4' }), false);
+  assert.equal(isDesignerUploadTooLarge({ size: 1024 * MB + 1, type: 'video/mp4' }), true);
+  assert.equal(isDesignerUploadTooLarge({ size: 32 * MB, type: 'image/png' }), false);
+  assert.equal(isDesignerUploadTooLarge({ size: 32 * MB + 1, type: 'image/png' }), true);
+  assert.equal(isDesignerUploadTooLarge({ size: 32 * MB + 1, type: 'audio/mpeg' }), true);
+});
+
+test('storeDesignerUpload rejects an oversized file before uploading it', async (t) => {
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('fetch must not be called');
+  });
+  const file = { name: 'huge.mp4', size: 1024 * MB + 1, type: 'video/mp4' };
+
+  await assert.rejects(storeDesignerUpload(file), { message: DESIGNER_UPLOAD_TOO_LARGE });
+  assert.equal(fetchMock.mock.callCount(), 0);
 });

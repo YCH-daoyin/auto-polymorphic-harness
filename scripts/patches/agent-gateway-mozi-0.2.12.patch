@@ -1,0 +1,14 @@
+diff --git a/agent_gateway/channel_manager/web/web_connect.py b/agent_gateway/channel_manager/web/web_connect.py
+index 66e9da1..2e16211 100644
+--- a/agent_gateway/channel_manager/web/web_connect.py
++++ b/agent_gateway/channel_manager/web/web_connect.py
+@@ -2068,6 +2068,9 @@ class WebChannel(BaseWsChannel):
+             # design page binds to; the {session_id, content} reduction here
+             # would blank the canvas (empty canvas / no node progress).
+             or event_name.startswith("designer.")
++            # 墨小鱼：入口四态路由探针与永久隔离事件需要完整 payload 到前端。
++            or event_name in {"chat.route", "session.quarantined"}
++            or event_name.startswith("chat.route.")
+             # webui.* frames carry target/root/revision/theme; the reduction to
+             # {session_id, content} drops them, so extension UI (for example the
+             # AgentServer token/weather widgets) never renders. Only the four
