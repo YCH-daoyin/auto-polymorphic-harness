@@ -1078,6 +1078,19 @@ class RuntimePromptRail(DeepAgentRail):
             )
         else:
             await self._clear_prompt_attachment(ctx, section="mozi.line_wakeup")
+        recall_block = str(self._request_metadata.get("mozi_line_recall_block") or "").strip()
+        if recall_block:
+            from jiuwenswarm.common.memory_v3.recall import RECALL_BLOCK_MAX_CHARS
+
+            await self._upsert_prompt_attachment(
+                ctx,
+                section="mozi.line_recall",
+                content=recall_block[:RECALL_BLOCK_MAX_CHARS],
+                kind=PromptAttachmentKind.RUNTIME,
+                priority=90,
+            )
+        else:
+            await self._clear_prompt_attachment(ctx, section="mozi.line_recall")
 
         return runtime_state
 

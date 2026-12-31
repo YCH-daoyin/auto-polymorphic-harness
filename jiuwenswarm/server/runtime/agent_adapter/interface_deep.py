@@ -15379,6 +15379,20 @@ class JiuWenSwarmDeepAdapter:
         except Exception as exc:
             logger.warning("[JiuWenSwarmDeepAdapter] acp_chat registration failed: %s", exc)
 
+        # Memory V3 Phase 2: session-bound scoped recall tool (fail-closed scope).
+        try:
+            from jiuwenswarm.agents.harness.common.tools.memory_v3_tools import (
+                get_tools as _get_memory_v3_tools,
+            )
+
+            for tool in _get_memory_v3_tools(session_id=self._parent_session_id) or []:
+                self._register_agent_owned_tool(tool, agent_id)
+                tool_cards.append(tool.card)
+        except Exception as exc:  # noqa: BLE001 - recall tool must never break card build
+            logger.warning(
+                "[JiuWenSwarmDeepAdapter] memory_v3 recall tool skipped: %s", exc
+            )
+
         # 动态加载环境变量配置的非侵入式工具扩展（AGENT_EXTRA_TOOLS，仅企业版）
         self._append_extra_tool_cards(tool_cards)
 

@@ -585,6 +585,14 @@ def _persist_capsule_draft(
         now=now,
     )
     store.update_line(line_id, now=now, capsule_rev=rev)
+    try:
+        # Phase 2: capsule pointers become the line's L2 ledger entries. The
+        # capsule itself remains a pointer record; bodies stay out of L3.
+        from .recall import sync_capsule_pointers
+
+        sync_capsule_pointers(line_id, capsule)
+    except Exception as exc:  # noqa: BLE001 - ledger sync must never fail capsule generation
+        _log_warning("[MemoryV3] capsule ledger sync failed line=%s error=%s", line_id, type(exc).__name__)
     return capsule
 
 
@@ -972,6 +980,53 @@ def prepare_turn_sync(
     return ""
 
 
+AUTO_RECALL_LIMIT = 5
+AUTO_RECALL_BLOCK_MAX_CHARS = 3000
+
+
+def auto_recall_block(
+    session_id: str,
+    session_metadata: dict[str, Any] | None = None,
+    query: str = "",
+    *,
+    limit: int = AUTO_RECALL_LIMIT,
+    max_chars: int = AUTO_RECALL_BLOCK_MAX_CHARS,
+) -> str:
+    """Automatic per-turn scoped recall block for the prompt attachment rail.
+
+    The scope is derived from the session's current line (project line when a
+    real project is active, otherwise companion). ``recall`` still enforces its
+    permission matrix; failures degrade to an empty block, never break the turn.
+    """
+    q = " ".join(str(query or "").split())
+    if not str(session_id or "").strip() or not q:
+        return ""
+    try:
+        from .recall import COMPANION_SCOPE, build_recall_block, recall as scoped_recall, scope_of_line
+    except Exception:
+        return ""
+    line: dict[str, Any] | None = None
+    try:
+        if isinstance(session_metadata, dict):
+            ctx = _active_project_from_metadata(session_metadata)
+            pid = str(ctx.get("project_id") or "").strip()
+            if _is_real_project_id(pid):
+                line = ensure_project_line(
+                    pid, str(ctx.get("project_dir") or ""), str(ctx.get("project_name") or ""),
+                )
+        if line is None:
+            line = resolve_line_for_session(session_id)
+    except Exception:
+        line = None
+    scope = scope_of_line(line) if line is not None else COMPANION_SCOPE
+    try:
+        result = scoped_recall(q, scope=scope, session_id=session_id, limit=limit)
+        return build_recall_block(result, max_chars=max_chars)
+    except Exception as exc:  # noqa: BLE001 - auto recall must never fail the turn
+        _log_warning("[MemoryV3] auto recall failed session=%s error=%s", session_id, type(exc).__name__)
+        return ""
+
+
 def reset_sweep_throttle() -> None:
     """Test helper: clear the in-process sweep throttle."""
     global _LAST_SWEEP_AT
@@ -980,7 +1035,7 @@ def reset_sweep_throttle() -> None:
 
 __all__ = [
     "COMPANION_LINE_ID", "RECENT_ROUNDS_N", "IDLE_TIMEOUT_SECONDS",
-    "WAKEUP_BLOCK_MAX_CHARS",
+    "WAKEUP_BLOCK_MAX_CHARS", "AUTO_RECALL_LIMIT", "AUTO_RECALL_BLOCK_MAX_CHARS",
     "memory_v3_dir", "lines_db_path", "capsules_db_path",
     "project_line_id", "ensure_companion_line", "ensure_project_line",
     "get_line", "list_lines", "line_for_session", "bind_session_to_line",
@@ -988,5 +1043,5 @@ __all__ = [
     "generate_capsule", "sleep_line", "sleep_current_line",
     "schedule_sleep_current_line", "sweep_idle_lines", "build_wakeup_block",
     "wake_line", "prepare_turn", "prepare_turn_sync", "wake_line_sync",
-    "reset_sweep_throttle",
+    "auto_recall_block", "reset_sweep_throttle",
 ]

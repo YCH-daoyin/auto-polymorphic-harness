@@ -1044,9 +1044,34 @@ def _clean_model_reply(text: Any) -> str:
     return "" if _has_model_markup(t) else t
 
 
+_MEMORY_V3_RECALL_OPENAI_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "memory_v3_recall",
+        "description": (
+            "按作用域召回 Memory V3 台账与胶囊卡片。scope 必填、缺省即拒绝："
+            "陪伴线只能用 `companion`（只返回胶囊卡片，不返回项目正文）；"
+            "跨线 scope 会被拒绝并标记 escalated。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "检索关键词或问题片段"},
+                "scope": {"type": "string", "description": "必填：`companion` 或 `project:<line_id>`"},
+                "expand_capsule_id": {"type": "string", "description": "尝试展开胶囊正文（陪伴线会被拒）"},
+                "limit": {"type": "integer", "description": "最多返回条数，默认 10"},
+            },
+            "required": ["scope"],
+        },
+    },
+}
+
+
 async def _companion_reply_with_world(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
+    *,
+    session_id: str = "",
 ) -> str:
     """主 LLM 带世界工具的循环：调工具 → 结果喂回 → 直到她说出一句人话（最多五步）。
 
@@ -1082,6 +1107,32 @@ async def _companion_reply_with_world(
                     args = _parse_tool_args(fn.get("arguments"))
                     if name:
                         tool_names.append(name)
+                    if name == "memory_v3_recall":
+                        try:
+                            from jiuwenswarm.common import memory_v3
+
+                            try:
+                                limit = int(args.get("limit") or 10)
+                            except (TypeError, ValueError):
+                                limit = 10
+                            rec = memory_v3.recall(
+                                str(args.get("query") or ""),
+                                scope=str(args.get("scope") or ""),
+                                session_id=session_id,
+                                expand_capsule_id=str(args.get("expand_capsule_id") or ""),
+                                limit=limit,
+                            )
+                            rec_out = dict(rec)
+                            rec_out["block"] = memory_v3.build_recall_block(rec)
+                            content = json.dumps(rec_out, ensure_ascii=False)
+                        except Exception as exc:  # noqa: BLE001 - recall failure never breaks chat
+                            content = json.dumps({"ok": False, "error": type(exc).__name__}, ensure_ascii=False)
+                        convo.append({
+                            "role": "tool",
+                            "tool_call_id": str(call.get("id") or ""),
+                            "content": content[:6000],
+                        })
+                        continue
                     out = await world_bridge.run_tool(name, args) if name else {"ok": False, "error": "empty-tool-name"}
                     convo.append({
                         "role": "tool",
@@ -1168,7 +1219,16 @@ async def companion_reply_structured(
             raw_reply = ""
     elif world_tools:
         try:
-            raw_reply = await _companion_reply_with_world(messages, world_tools)
+            tools = list(world_tools)
+            if not any(
+                isinstance(t, dict)
+                and (t.get("function") or {}).get("name") == "memory_v3_recall"
+                for t in tools
+            ):
+                tools.append(_MEMORY_V3_RECALL_OPENAI_TOOL)
+            raw_reply = await _companion_reply_with_world(
+                messages, tools, session_id=session_id,
+            )
         except Exception:
             raw_reply = ""
     else:

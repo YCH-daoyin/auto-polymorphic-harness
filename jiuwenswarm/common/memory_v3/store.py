@@ -13,8 +13,10 @@ may call an LLM) is awaited/scheduled separately by the service layer.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -106,6 +108,41 @@ CREATE TABLE IF NOT EXISTS capsules (
 CREATE INDEX IF NOT EXISTS idx_capsules_line_rev ON capsules(line_id, rev DESC);
 """
 
+_LEDGER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    entry_id TEXT PRIMARY KEY,
+    owner TEXT NOT NULL DEFAULT '__default__',
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    source_scope TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    version INTEGER NOT NULL DEFAULT 1,
+    supersedes TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_scope_status
+    ON ledger_entries(scope, status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ledger_scope_kind ON ledger_entries(scope, kind);
+CREATE TABLE IF NOT EXISTS recall_events (
+    recall_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL DEFAULT '',
+    caller_scope TEXT NOT NULL DEFAULT '',
+    requested_scope TEXT NOT NULL DEFAULT '',
+    effective_scopes_json TEXT NOT NULL DEFAULT '[]',
+    query TEXT NOT NULL DEFAULT '',
+    hits INTEGER NOT NULL DEFAULT 0,
+    capsule_cards INTEGER NOT NULL DEFAULT 0,
+    escalated INTEGER NOT NULL DEFAULT 0,
+    denied_reason TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recall_events_created ON recall_events(created_at DESC);
+"""
+
 
 def _lines_conn():
     return _open(v3_paths.lines_db_path(), _LINES_SCHEMA)
@@ -113,6 +150,10 @@ def _lines_conn():
 
 def _capsules_conn():
     return _open(v3_paths.capsules_db_path(), _CAPSULES_SCHEMA)
+
+
+def _ledger_conn():
+    return _open(v3_paths.ledger_db_path(), _LEDGER_SCHEMA)
 
 
 def _row_to_line(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -348,3 +389,206 @@ def list_capsules(line_id: str) -> list[dict[str, Any]]:
             "SELECT * FROM capsules WHERE line_id = ? ORDER BY rev DESC", (str(line_id),)
         ).fetchall()
     return [_row_to_capsule(r) for r in rows if r is not None]
+
+
+def list_all_active_capsules() -> list[dict[str, Any]]:
+    """All active capsule pointer records across lines (for companion card recall)."""
+    with _capsules_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM capsules WHERE status = 'active' ORDER BY created_at DESC"
+        ).fetchall()
+    return [_row_to_capsule(r) for r in rows if r is not None]
+
+
+# ── ledger.sqlite3 (Phase 2: scoped L2/L3 ledger + recall audit) ─────────────
+
+def _require_scope(scope: Any) -> str:
+    value = str(scope or "").strip()
+    if not value:
+        # Defense #2: every ledger read/write must name its scope explicitly.
+        raise ValueError("scope is required")
+    return value
+
+
+def _row_to_ledger_entry(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out = {key: row[key] for key in row.keys()}
+    try:
+        out["meta"] = json.loads(out.get("meta_json") or "{}")
+    except Exception:
+        out["meta"] = {}
+    return out
+
+
+def insert_ledger_entry(
+    *,
+    scope: str,
+    kind: str,
+    text: str,
+    entry_id: str = "",
+    owner: str = "__default__",
+    source: str = "",
+    source_scope: str = "",
+    status: str = "active",
+    version: int = 1,
+    supersedes: str = "",
+    meta: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    scope_value = _require_scope(scope)
+    ts = _now(now)
+    eid = str(entry_id or f"led_{uuid.uuid4().hex[:12]}")
+    with _ledger_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO ledger_entries (
+                entry_id, owner, scope, kind, text, source, source_scope,
+                status, version, supersedes, created_at, updated_at, meta_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                eid, str(owner), scope_value, str(kind), str(text), str(source),
+                str(source_scope), str(status), int(version), str(supersedes),
+                ts, ts, json.dumps(meta or {}, ensure_ascii=False),
+            ),
+        )
+    row = get_ledger_entry(eid)
+    assert row is not None
+    return row
+
+
+def get_ledger_entry(entry_id: str) -> dict[str, Any] | None:
+    with _ledger_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM ledger_entries WHERE entry_id = ?", (str(entry_id),)
+        ).fetchone()
+    return _row_to_ledger_entry(row)
+
+
+def find_active_ledger_entry(scope: str, kind: str, text: str) -> dict[str, Any] | None:
+    scope_value = _require_scope(scope)
+    with _ledger_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM ledger_entries WHERE scope = ? AND kind = ? AND text = ? "
+            "AND status = 'active' ORDER BY updated_at DESC LIMIT 1",
+            (scope_value, str(kind), str(text)),
+        ).fetchone()
+    return _row_to_ledger_entry(row)
+
+
+def _query_score(query: str, haystack: str) -> int:
+    """Loose lexical score: exact terms score 3, CJK/alnum bigrams score 1 each."""
+    tokens = re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+", str(query or "").casefold())
+    if not tokens:
+        return 0
+    score = 0
+    for token in tokens:
+        if token in haystack:
+            score += 3
+            continue
+        if len(token) >= 2:
+            for i in range(len(token) - 1):
+                bigram = token[i : i + 2]
+                if bigram in haystack:
+                    score += 1
+    return score
+
+
+def list_ledger_entries(
+    scope: str,
+    *,
+    kinds: list[str] | tuple[str, ...] | None = None,
+    query: str = "",
+    status: str | None = "active",
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """List ledger entries for one scope; ``query`` is matched loosely in Python.
+
+    ``scope`` is mandatory (fail-closed); there is no "all scopes" query.
+    """
+    scope_value = _require_scope(scope)
+    sql = "SELECT * FROM ledger_entries WHERE scope = ?"
+    params: list[Any] = [scope_value]
+    if status is not None:
+        sql += " AND status = ?"
+        params.append(str(status))
+    sql += " ORDER BY updated_at DESC, entry_id"
+    with _ledger_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    entries = [_row_to_ledger_entry(r) for r in rows if r is not None]
+    if kinds:
+        allowed = {str(k) for k in kinds}
+        entries = [e for e in entries if str(e.get("kind")) in allowed]
+    if str(query or "").strip():
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for entry in entries:
+            haystack = f"{entry.get('kind', '')} {entry.get('text', '')}".casefold()
+            score = _query_score(query, haystack)
+            if score > 0:
+                scored.append((score, entry))
+        scored.sort(key=lambda item: (-item[0], -float(item[1].get("updated_at") or 0.0)))
+        entries = [entry for _, entry in scored]
+    return entries[: max(0, int(limit))]
+
+
+def mark_ledger_entry_status(entry_id: str, status: str, *, now: float | None = None) -> dict[str, Any] | None:
+    ts = _now(now)
+    with _ledger_conn() as conn:
+        conn.execute(
+            "UPDATE ledger_entries SET status = ?, updated_at = ? WHERE entry_id = ?",
+            (str(status), ts, str(entry_id)),
+        )
+    return get_ledger_entry(entry_id)
+
+
+def log_recall_event(
+    *,
+    session_id: str = "",
+    caller_scope: str = "",
+    requested_scope: str = "",
+    effective_scopes: list[str] | None = None,
+    query: str = "",
+    hits: int = 0,
+    capsule_cards: int = 0,
+    escalated: bool = False,
+    denied_reason: str = "",
+    recall_id: str = "",
+    now: float | None = None,
+) -> str:
+    rid = str(recall_id or f"rec_{uuid.uuid4().hex[:12]}")
+    with _ledger_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO recall_events (
+                recall_id, session_id, caller_scope, requested_scope,
+                effective_scopes_json, query, hits, capsule_cards,
+                escalated, denied_reason, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rid, str(session_id), str(caller_scope), str(requested_scope),
+                json.dumps(list(effective_scopes or []), ensure_ascii=False),
+                str(query or "")[:500], int(hits), int(capsule_cards),
+                1 if escalated else 0, str(denied_reason), _now(now),
+            ),
+        )
+    return rid
+
+
+def list_recall_events(limit: int = 20) -> list[dict[str, Any]]:
+    with _ledger_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM recall_events ORDER BY created_at DESC, recall_id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = {key: row[key] for key in row.keys()}
+        try:
+            item["effective_scopes"] = json.loads(item.get("effective_scopes_json") or "[]")
+        except Exception:
+            item["effective_scopes"] = []
+        item["escalated"] = bool(item.get("escalated"))
+        out.append(item)
+    return out

@@ -3655,6 +3655,18 @@ class JiuwenSwarmCodeAdapter(JiuWenSwarmDeepAdapter):
                 register_tool(tool, agent_id)
                 tool_cards.append(tool.card)
 
+        # Memory V3 Phase 2: session-bound scoped recall tool (fail-closed scope).
+        try:
+            from jiuwenswarm.agents.harness.common.tools.memory_v3_tools import (
+                get_tools as _get_memory_v3_tools,
+            )
+
+            for tool in _get_memory_v3_tools(session_id=self._parent_session_id) or []:
+                register_tool(tool, agent_id)
+                tool_cards.append(tool.card)
+        except Exception as exc:  # noqa: BLE001 - recall tool must never break card build
+            logger.warning("[JiuwenSwarmCodeAdapter] memory_v3 recall tool skipped: %s", exc)
+
         multimodal_tools = self._register_multimodal_tools(agent_id)
         self._set_multimodal_runtime_state(multimodal_tools)
         tool_cards.extend(tool.card for tool in multimodal_tools)

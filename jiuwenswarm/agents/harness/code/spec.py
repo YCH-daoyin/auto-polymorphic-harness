@@ -186,6 +186,19 @@ def _build_code_tool_bundle(
                 tools.append(result)
         if include_skill_retrieval:
             tools.extend(adapter._build_skill_retrieval_toolkit(agent_id) or [])  # pylint: disable=protected-access
+        # Memory V3 Phase 2: session-bound scoped recall tool (fail-closed scope).
+        try:
+            from jiuwenswarm.agents.harness.common.tools.memory_v3_tools import (
+                get_tools as _get_memory_v3_tools,
+            )
+
+            tools.extend(
+                _get_memory_v3_tools(
+                    session_id=getattr(adapter, "_parent_session_id", None)
+                ) or []
+            )
+        except Exception:  # noqa: BLE001 - recall tool must never break code spec build
+            pass
     ctx.artifacts.tools = tools
     # DeepAgentSpec currently has no tool_owner_id field. Register configured
     # tool instances with the existing session-qualified owner and let the

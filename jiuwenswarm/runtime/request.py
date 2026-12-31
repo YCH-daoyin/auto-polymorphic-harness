@@ -653,6 +653,21 @@ async def prepare_chat_turn(
             except Exception:
                 logger.debug("[MemoryV3] prepare_turn failed", exc_info=True)
 
+        try:
+            # Memory V3 Phase 2: automatic scoped recall for this turn's prompt.
+            # Scope comes from the session's line; recall() enforces the read
+            # matrix and build_recall_block() drops anything outside it.
+            if request.req_method in CHAT_TURN_METHODS:
+                from jiuwenswarm.common import memory_v3
+
+                recall_query = str(params.get("query") or params.get("content") or "")
+                recall_block = memory_v3.auto_recall_block(session_id, session_metadata, recall_query)
+                if recall_block:
+                    request.metadata = dict(request.metadata or {})
+                    request.metadata["mozi_line_recall_block"] = recall_block
+        except Exception:
+            logger.debug("[MemoryV3] auto recall failed", exc_info=True)
+
         if isinstance(project_dir, str) and project_dir.strip():
             project_dir = project_dir.strip()
             request.params["project_dir"] = project_dir

@@ -46,6 +46,36 @@ def main() -> None:
     prep_parser = sub.add_parser("prepare", help="run prepare_turn for a session")
     prep_parser.add_argument("session_id")
 
+    ledger_parser = sub.add_parser("ledger", help="list ledger entries for one scope")
+    ledger_parser.add_argument("scope")
+    ledger_parser.add_argument("--kind", action="append", default=[])
+    ledger_parser.add_argument("--query", default="")
+    ledger_parser.add_argument("--limit", type=int, default=50)
+    ledger_parser.add_argument("--all-status", action="store_true")
+
+    remember_parser = sub.add_parser("remember", help="write a ledger entry through the gate")
+    remember_parser.add_argument("scope")
+    remember_parser.add_argument("kind")
+    remember_parser.add_argument("text")
+    remember_parser.add_argument("--session-id", default="")
+    remember_parser.add_argument("--line-id", default="")
+    remember_parser.add_argument("--source", default="")
+    remember_parser.add_argument("--source-scope", default="")
+    remember_parser.add_argument("--explicit-signal", action="store_true")
+    remember_parser.add_argument("--supersedes", default="")
+
+    recall_parser = sub.add_parser("recall", help="scoped recall (scope is required)")
+    recall_parser.add_argument("scope")
+    recall_parser.add_argument("--query", default="")
+    recall_parser.add_argument("--session-id", default="")
+    recall_parser.add_argument("--line-id", default="")
+    recall_parser.add_argument("--expand-capsule-id", default="")
+    recall_parser.add_argument("--limit", type=int, default=10)
+    recall_parser.add_argument("--block", action="store_true")
+
+    events_parser = sub.add_parser("recall-events", help="show recent recall audit events")
+    events_parser.add_argument("--limit", type=int, default=20)
+
     args = parser.parse_args()
     if args.command == "lines":
         _print(memory_v3.list_lines())
@@ -69,6 +99,46 @@ def main() -> None:
     elif args.command == "prepare":
         block = asyncio.run(memory_v3.prepare_turn(args.session_id))
         print(block or "(no wake-up block)")
+    elif args.command == "ledger":
+        from jiuwenswarm.common.memory_v3 import store
+
+        entries = store.list_ledger_entries(
+            args.scope,
+            kinds=args.kind or None,
+            query=args.query,
+            status=None if args.all_status else "active",
+            limit=args.limit,
+        )
+        _print(entries)
+    elif args.command == "remember":
+        result = memory_v3.remember(
+            args.scope,
+            args.kind,
+            args.text,
+            session_id=args.session_id,
+            line_id=args.line_id,
+            source=args.source,
+            source_scope=args.source_scope,
+            explicit_signal=args.explicit_signal,
+            supersedes=args.supersedes,
+        )
+        _print(result)
+    elif args.command == "recall":
+        result = memory_v3.recall(
+            args.query,
+            scope=args.scope,
+            session_id=args.session_id,
+            line_id=args.line_id,
+            expand_capsule_id=args.expand_capsule_id,
+            limit=args.limit,
+        )
+        _print(result)
+        if args.block:
+            print(memory_v3.build_recall_block(result))
+    elif args.command == "recall-events":
+        from jiuwenswarm.common.memory_v3 import store
+
+        _print(store.list_recall_events(limit=args.limit))
 
 
 if __name__ == "__main__":

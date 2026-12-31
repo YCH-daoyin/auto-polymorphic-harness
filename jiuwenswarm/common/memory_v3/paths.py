@@ -26,4 +26,13 @@ def capsules_db_path() -> Path:
     return memory_v3_dir() / "capsules.sqlite3"
 
 
-__all__ = ["memory_v3_dir", "lines_db_path", "capsules_db_path"]
+def ledger_db_path() -> Path:
+    """Scoped ledger database (L2 project ledger + L3 companion entries + recall log).
+
+    Phase 2 defense #1: physically separate from lines/capsules so scope queries
+    never cross stores by accident.
+    """
+    return memory_v3_dir() / "ledger.sqlite3"
+
+
+__all__ = ["memory_v3_dir", "lines_db_path", "capsules_db_path", "ledger_db_path"]
